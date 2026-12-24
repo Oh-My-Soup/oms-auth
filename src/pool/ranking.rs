@@ -122,7 +122,8 @@ impl AccountUsageMetrics {
         Ok(())
     }
 
-    /// Effective usage percentage (maximum of measured windows, or `None` if unmeasured).
+    /// Effective usage percentage (maximum of finite measured windows clamped to `[0.0, 100.0]`,
+    /// or `None` if unmeasured).
     #[must_use]
     pub fn effective_usage_pct(&self) -> Option<f64> {
         [
@@ -132,6 +133,8 @@ impl AccountUsageMetrics {
         ]
         .into_iter()
         .flatten()
+        .filter(|pct| pct.is_finite())
+        .map(|pct| pct.clamp(0.0, 100.0))
         .reduce(f64::max)
     }
 
@@ -139,9 +142,10 @@ impl AccountUsageMetrics {
     /// `reserve_pct`.
     #[must_use]
     pub fn is_in_reserve(&self, reserve_pct: f64) -> bool {
+        let effective_reserve = normalize_metric(reserve_pct, 0.0, 100.0, DEFAULT_RESERVE_PCT);
         self.effective_usage_pct().is_some_and(|used| {
             let remaining = (100.0 - used).max(0.0);
-            remaining <= reserve_pct + METRIC_EPSILON
+            remaining <= effective_reserve + METRIC_EPSILON
         })
     }
 
@@ -149,7 +153,8 @@ impl AccountUsageMetrics {
     #[must_use]
     pub fn is_hot_window(&self) -> bool {
         self.primary_window_usage_pct
-            .is_some_and(|used| used >= HOT_PRIMARY_WINDOW_PCT - METRIC_EPSILON)
+            .filter(|used| used.is_finite())
+            .is_some_and(|used| used.clamp(0.0, 100.0) >= HOT_PRIMARY_WINDOW_PCT - METRIC_EPSILON)
     }
 }
 
@@ -263,16 +268,26 @@ fn compare_ranked_candidates(
         return by_priority;
     }
 
-    // 5. Higher health score first.
-    let by_health = compare_f64_desc(left.health_score, right.health_score);
+    // 5. Higher health score first (strict total order on canonicalized finite health).
+    let left_health = normalize_metric(left.health_score, 0.0, 1.0, 0.0);
+    let right_health = normalize_metric(right.health_score, 0.0, 1.0, 0.0);
+    let by_health = right_health.total_cmp(&left_health);
     if by_health != Ordering::Equal {
         return by_health;
     }
 
-    // 6. Measured usage before unmeasured, then 7. Lower usage_pct first.
-    match (left.usage_pct, right.usage_pct) {
-        (Some(left_usage), Some(right_usage)) => {
-            let by_usage = compare_f64_asc(left_usage, right_usage);
+    // 6. Measured finite usage before unmeasured, then 7. Lower usage_pct first.
+    let left_usage = left
+        .usage_pct
+        .filter(|usage| usage.is_finite())
+        .map(|usage| normalize_metric(usage, 0.0, 100.0, 100.0));
+    let right_usage = right
+        .usage_pct
+        .filter(|usage| usage.is_finite())
+        .map(|usage| normalize_metric(usage, 0.0, 100.0, 100.0));
+    match (left_usage, right_usage) {
+        (Some(left_val), Some(right_val)) => {
+            let by_usage = left_val.total_cmp(&right_val);
             if by_usage != Ordering::Equal {
                 return by_usage;
             }
@@ -286,18 +301,14 @@ fn compare_ranked_candidates(
     left.meta.id.cmp(&right.meta.id)
 }
 
-fn compare_f64_asc(left: f64, right: f64) -> Ordering {
-    if (left - right).abs() <= METRIC_EPSILON {
-        Ordering::Equal
-    } else if left < right {
-        Ordering::Less
-    } else {
-        Ordering::Greater
+/// Normalize a floating-point metric into `[min, max]`, canonicalizing `-0.0` to `+0.0` and mapping
+/// non-finite values (`NaN`, `±inf`) deterministically to `fallback`.
+pub(crate) fn normalize_metric(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if !value.is_finite() {
+        return fallback;
     }
-}
-
-fn compare_f64_desc(left: f64, right: f64) -> Ordering {
-    compare_f64_asc(right, left)
+    let clamped = value.clamp(min, max);
+    if clamped == 0.0 { 0.0 } else { clamped }
 }
 
 /// Options controlling read-only [`crate::AccountPoolManager::dry_balance`] preview.
@@ -399,9 +410,10 @@ pub(crate) fn compute_headroom_weights(ranked: &[RankedAccountCandidate]) -> Vec
             }
             let remaining = candidate
                 .usage_pct
-                .map_or(50.0, |used| (100.0 - used).max(1.0));
+                .filter(|used| used.is_finite())
+                .map_or(50.0, |used| (100.0 - used.clamp(0.0, 100.0)).max(1.0));
             let reserve_factor = if candidate.in_reserve { 0.1 } else { 1.0 };
-            let health_factor = candidate.health_score.max(0.05);
+            let health_factor = normalize_metric(candidate.health_score, 0.0, 1.0, 0.0).max(0.05);
             remaining * reserve_factor * health_factor
         })
         .collect();
@@ -414,4 +426,108 @@ pub(crate) fn compute_headroom_weights(ranked: &[RankedAccountCandidate]) -> Vec
         .into_iter()
         .map(|score| ((score / total) * 100.0 * 100.0).round() / 100.0)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::CredentialKind;
+
+    fn make_candidate(
+        id: u64,
+        health_score: f64,
+        usage_pct: Option<f64>,
+    ) -> RankedAccountCandidate {
+        let identity = AccountIdentityKey::new(format!("acct-{id}")).unwrap();
+        let affinity = identity.to_affinity().unwrap();
+        RankedAccountCandidate {
+            meta: StoredCredentialMeta {
+                id: CredentialId::new(id).unwrap(),
+                row_uuid: format!("uuid-{id:08x}"),
+                provider: ProviderId::anthropic(),
+                kind: CredentialKind::OAuth,
+                identity_key: identity,
+                account_affinity: affinity,
+                account_id: None,
+                email: None,
+                label: None,
+                org_id: None,
+                org_name: None,
+                scopes: Vec::new(),
+                expires_at_unix_ms: None,
+                custom_header_names: Vec::new(),
+                disabled_reason: None,
+                created_at_unix_ms: 0,
+                updated_at_unix_ms: 0,
+            },
+            blocked: false,
+            blocked_until_unix_ms: None,
+            in_reserve: false,
+            hot_window: false,
+            usage_pct,
+            reserve_pct: DEFAULT_RESERVE_PCT,
+            health_score,
+            priority: 0,
+            pin_state: SessionPinState::None,
+        }
+    }
+
+    #[test]
+    fn rank_candidates_implements_strict_total_order_for_close_and_non_finite_metrics() {
+        let mut candidates = Vec::new();
+        // Closely spaced finite usage_pct values (0.8e-6 apart) previously caused epsilon cycles.
+        for index in 0..25_u32 {
+            let usage = 10.0 + f64::from(index) * 0.8e-6;
+            let health = 1.0 - f64::from(index) * 0.8e-6;
+            candidates.push(make_candidate(u64::from(index) + 1, health, Some(usage)));
+        }
+        // Non-finite and signed-zero values must satisfy reflexivity, antisymmetry, and transitivity.
+        candidates.push(make_candidate(100, f64::NAN, Some(f64::NAN)));
+        candidates.push(make_candidate(101, f64::INFINITY, Some(f64::INFINITY)));
+        candidates.push(make_candidate(
+            102,
+            f64::NEG_INFINITY,
+            Some(f64::NEG_INFINITY),
+        ));
+        candidates.push(make_candidate(103, -0.0, Some(-0.0)));
+        candidates.push(make_candidate(104, 0.0, Some(0.0)));
+        candidates.push(make_candidate(105, 1.0, None));
+        candidates.push(make_candidate(106, f64::NAN, Some(5.0)));
+        candidates.push(make_candidate(107, 1.0, Some(f64::NAN)));
+
+        for left in &candidates {
+            assert_eq!(compare_ranked_candidates(left, left), Ordering::Equal);
+            for right in &candidates {
+                let forward = compare_ranked_candidates(left, right);
+                let backward = compare_ranked_candidates(right, left);
+                assert_eq!(forward, backward.reverse());
+            }
+        }
+        for first in &candidates {
+            for second in &candidates {
+                if compare_ranked_candidates(first, second) == Ordering::Less {
+                    for third in &candidates {
+                        if compare_ranked_candidates(second, third) == Ordering::Less {
+                            assert_eq!(compare_ranked_candidates(first, third), Ordering::Less);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Reverse input and sort via driftsort (`slice::sort_by`) without panicking.
+        candidates.reverse();
+        rank_candidates(&mut candidates);
+        for pair in candidates.windows(2) {
+            assert_ne!(
+                compare_ranked_candidates(&pair[0], &pair[1]),
+                Ordering::Greater
+            );
+        }
+
+        // Headroom weights stay finite even with NaN/inf fields.
+        let weights = compute_headroom_weights(&candidates);
+        assert_eq!(weights.len(), candidates.len());
+        assert!(weights.iter().all(|weight| weight.is_finite()));
+    }
 }

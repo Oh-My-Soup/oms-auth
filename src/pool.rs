@@ -45,7 +45,7 @@ use self::{
         clear_blocks, effective_block_deadlines, list_active_blocks, prune_expired_blocks,
         record_cooldown_block,
     },
-    ranking::compute_headroom_weights,
+    ranking::{compute_headroom_weights, normalize_metric},
 };
 use crate::{
     error::AuthError,
@@ -217,7 +217,7 @@ impl AccountPoolManager {
             match row {
                 Some((priority_raw, reserve_pct, disabled_raw)) => Ok(AccountRoutingPolicy {
                     priority: i32::try_from(priority_raw).unwrap_or(0),
-                    reserve_pct: reserve_pct.clamp(0.0, 100.0),
+                    reserve_pct: normalize_metric(reserve_pct, 0.0, 100.0, DEFAULT_RESERVE_PCT),
                     disabled: disabled_raw != 0,
                 }),
                 None => Ok(AccountRoutingPolicy::default()),
@@ -288,7 +288,10 @@ impl AccountPoolManager {
                 )
                 .optional()
                 .map_err(|error| db_error("read health_score", &error))?;
-            let next = (current.unwrap_or(DEFAULT_HEALTH_SCORE) + delta).clamp(0.0, 1.0);
+            let base_health = current.map_or(DEFAULT_HEALTH_SCORE, |value| {
+                normalize_metric(value, 0.0, 1.0, DEFAULT_HEALTH_SCORE)
+            });
+            let next = normalize_metric(base_health + delta, 0.0, 1.0, DEFAULT_HEALTH_SCORE);
             transaction
                 .execute(
                     "INSERT INTO account_usage_snapshots (
@@ -469,7 +472,7 @@ impl AccountPoolManager {
             });
         };
 
-        if options.record_affinity {
+        if options.record_affinity && options.pool_filter.is_none() {
             if let Some(session_id) = options.session_id {
                 upsert_session_affinity(&self.store, provider, session_id, chosen.meta.id, false)?;
             }
@@ -568,6 +571,18 @@ impl AccountPoolManager {
             selection_reason,
             candidates,
         })
+    }
+
+    /// Compute the earliest recovery timestamp across all eligible blocked accounts matching
+    /// `options` (honoring `pool_filter`, `model_id`, disabled policies, and per-account max across
+    /// applicable block scopes).
+    pub(crate) fn earliest_recovery_ms_for_options(
+        &self,
+        provider: &ProviderId,
+        options: &SelectionOptions,
+    ) -> Result<Option<u64>, AuthError> {
+        let evaluation = self.evaluate_candidates(provider, options)?;
+        Ok(evaluation.earliest_blocked_until_unix_ms)
     }
 
     fn evaluate_candidates(
@@ -779,7 +794,7 @@ fn load_provider_policies(
                 key,
                 AccountRoutingPolicy {
                     priority: i32::try_from(priority_raw).unwrap_or(0),
-                    reserve_pct: reserve_pct.clamp(0.0, 100.0),
+                    reserve_pct: normalize_metric(reserve_pct, 0.0, 100.0, DEFAULT_RESERVE_PCT),
                     disabled: disabled_raw != 0,
                 },
             );
@@ -833,10 +848,16 @@ fn load_provider_usages(
             usages.insert(
                 cred_id,
                 AccountUsageMetrics {
-                    usage_pct,
-                    primary_window_usage_pct: primary_pct,
-                    secondary_window_usage_pct: secondary_pct,
-                    health_score: health_score.clamp(0.0, 1.0),
+                    usage_pct: usage_pct
+                        .filter(|value| value.is_finite())
+                        .map(|value| normalize_metric(value, 0.0, 100.0, 0.0)),
+                    primary_window_usage_pct: primary_pct
+                        .filter(|value| value.is_finite())
+                        .map(|value| normalize_metric(value, 0.0, 100.0, 0.0)),
+                    secondary_window_usage_pct: secondary_pct
+                        .filter(|value| value.is_finite())
+                        .map(|value| normalize_metric(value, 0.0, 100.0, 0.0)),
+                    health_score: normalize_metric(health_score, 0.0, 1.0, DEFAULT_HEALTH_SCORE),
                     resets_at_unix_ms: resets_raw.map(i64_to_u64),
                     measured_at_unix_ms: i64_to_u64(measured_raw),
                 },

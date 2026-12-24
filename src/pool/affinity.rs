@@ -31,10 +31,20 @@ pub struct SessionAffinityRecord {
     pub last_used_at_unix_ms: u64,
 }
 
+struct ExistingAffinityRow {
+    credential_id: i64,
+    explicit_pin: i64,
+    pin_generation: i64,
+    last_used_at_unix_ms: i64,
+    identity_key: Option<String>,
+    disabled_reason: Option<String>,
+}
+
 /// Persist an explicit pin or warm automatic affinity for `(provider, session_id)` in SQLite.
 ///
-/// Re-recording warm affinity on the same credential preserves an existing `explicit_pin` flag so
-/// routine request traffic never demotes a user's `/session pin`.
+/// Warm affinity (`explicit_pin == false`) never demotes or overwrites an active explicit
+/// `/session pin`: if a different credential is passed with `explicit_pin == false`, the existing
+/// explicit pin is preserved untouched and returned.
 pub(crate) fn upsert_session_affinity(
     store: &CredentialStore,
     provider: &ProviderId,
@@ -44,22 +54,55 @@ pub(crate) fn upsert_session_affinity(
 ) -> Result<SessionAffinityRecord, AuthError> {
     let now_ms = store.clock().now_unix_ms();
     store.with_transaction(|transaction| {
-        let existing: Option<(i64, i64, i64)> = transaction
+        let existing: Option<ExistingAffinityRow> = transaction
             .query_row(
-                "SELECT credential_id, explicit_pin, pin_generation
-                 FROM session_affinity
-                 WHERE provider = ?1 AND session_id = ?2",
+                "SELECT sa.credential_id, sa.explicit_pin, sa.pin_generation,
+                        sa.last_used_at_unix_ms, ac.identity_key, ac.disabled_reason
+                 FROM session_affinity sa
+                 LEFT JOIN auth_credentials ac
+                   ON ac.id = sa.credential_id AND ac.provider = sa.provider
+                 WHERE sa.provider = ?1 AND sa.session_id = ?2",
                 params![provider.as_str(), u64_to_i64(session_id.as_u64())],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok(ExistingAffinityRow {
+                        credential_id: row.get(0)?,
+                        explicit_pin: row.get(1)?,
+                        pin_generation: row.get(2)?,
+                        last_used_at_unix_ms: row.get(3)?,
+                        identity_key: row.get(4)?,
+                        disabled_reason: row.get(5)?,
+                    })
+                },
             )
             .optional()
             .map_err(|error| db_error("read existing session affinity", &error))?;
 
+        if let Some(prev) = &existing {
+            if let (Some(prev_identity_raw), None) = (&prev.identity_key, &prev.disabled_reason) {
+                let prev_explicit = prev.explicit_pin != 0;
+                let prev_cred_id = i64_to_credential_id(prev.credential_id)?;
+                if !explicit_pin && prev_explicit && prev_cred_id != credential_id {
+                    let identity_key = AccountIdentityKey::new(prev_identity_raw.clone())?;
+                    let account_affinity = identity_key.to_affinity()?;
+                    return Ok(SessionAffinityRecord {
+                        provider: provider.clone(),
+                        session_id,
+                        credential_id: prev_cred_id,
+                        account_affinity,
+                        identity_key,
+                        explicit_pin: true,
+                        pin_generation: i64_to_u64(prev.pin_generation),
+                        last_used_at_unix_ms: i64_to_u64(prev.last_used_at_unix_ms),
+                    });
+                }
+            }
+        }
+
         let (effective_explicit, next_generation) = match existing {
-            Some((prev_cred_raw, prev_explicit_raw, prev_gen_raw)) => {
-                let same_cred = i64_to_u64(prev_cred_raw) == credential_id.as_u64();
-                let prev_explicit = prev_explicit_raw != 0;
-                let prev_gen = i64_to_u64(prev_gen_raw);
+            Some(prev) => {
+                let same_cred = i64_to_u64(prev.credential_id) == credential_id.as_u64();
+                let prev_explicit = prev.explicit_pin != 0 && prev.disabled_reason.is_none();
+                let prev_gen = i64_to_u64(prev.pin_generation);
                 if explicit_pin {
                     (true, prev_gen.saturating_add(1))
                 } else if same_cred && prev_explicit {

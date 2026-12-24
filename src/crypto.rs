@@ -119,7 +119,8 @@ impl CredentialCipher {
         aad: &[u8],
     ) -> Result<ZeroizingBytes, AuthError> {
         self.unseal_with_info(
-            sealed,
+            &sealed.salt_b64,
+            &sealed.ciphertext_b64,
             aad,
             ROW_HKDF_INFO,
             MAX_ROW_PLAINTEXT_BYTES,
@@ -143,8 +144,20 @@ impl CredentialCipher {
         sealed: &SealedPayload,
         aad: &[u8],
     ) -> Result<ZeroizingBytes, AuthError> {
+        self.unseal_bundle_parts(&sealed.salt_b64, &sealed.ciphertext_b64, aad)
+    }
+
+    /// Unseal an export bundle from borrowed base64 fields without cloning untrusted buffers
+    /// before checking encoded byte-length bounds (`CS-37`).
+    pub(crate) fn unseal_bundle_parts(
+        &self,
+        salt_b64: &str,
+        ciphertext_b64: &str,
+        aad: &[u8],
+    ) -> Result<ZeroizingBytes, AuthError> {
         self.unseal_with_info(
-            sealed,
+            salt_b64,
+            ciphertext_b64,
             aad,
             BUNDLE_HKDF_INFO,
             MAX_BUNDLE_PLAINTEXT_BYTES,
@@ -190,23 +203,44 @@ impl CredentialCipher {
 
     fn unseal_with_info(
         &self,
-        sealed: &SealedPayload,
+        salt_b64: &str,
+        ciphertext_b64: &str,
         aad: &[u8],
         hkdf_info: &[u8],
         max_plaintext_bytes: usize,
         context: &'static str,
     ) -> Result<ZeroizingBytes, AuthError> {
-        let salt_vec = BASE64_STANDARD
-            .decode(&sealed.salt_b64)
-            .map_err(|_| AuthError::CryptoTampered { context })?;
-        let mut salt: [u8; SALT_LEN] = salt_vec
-            .try_into()
-            .map_err(|_| AuthError::CryptoTampered { context })?;
+        // CS-37: enforce exact/bounded base64 byte-length limits BEFORE allocating decode buffers.
+        let expected_salt_b64_len = base64_encoded_len(SALT_LEN);
+        if salt_b64.len() != expected_salt_b64_len {
+            return Err(AuthError::CryptoTampered { context });
+        }
 
         let max_ciphertext_bytes = max_plaintext_bytes.saturating_add(GCM_TAG_LEN);
-        let ciphertext = BASE64_STANDARD
-            .decode(&sealed.ciphertext_b64)
-            .map_err(|_| AuthError::CryptoTampered { context })?;
+        let min_ciphertext_b64_len = base64_encoded_len(GCM_TAG_LEN);
+        let max_ciphertext_b64_len = base64_encoded_len(max_ciphertext_bytes);
+        if ciphertext_b64.len() < min_ciphertext_b64_len
+            || ciphertext_b64.len() > max_ciphertext_b64_len
+        {
+            return Err(AuthError::CryptoTampered { context });
+        }
+
+        let mut salt = [0_u8; SALT_LEN];
+        let decoded_salt_len = BASE64_STANDARD
+            .decode_slice(salt_b64, &mut salt)
+            .map_err(|_| {
+                salt.zeroize();
+                AuthError::CryptoTampered { context }
+            })?;
+        if decoded_salt_len != SALT_LEN {
+            salt.zeroize();
+            return Err(AuthError::CryptoTampered { context });
+        }
+
+        let ciphertext = BASE64_STANDARD.decode(ciphertext_b64).map_err(|_| {
+            salt.zeroize();
+            AuthError::CryptoTampered { context }
+        })?;
         if ciphertext.len() < GCM_TAG_LEN || ciphertext.len() > max_ciphertext_bytes {
             salt.zeroize();
             return Err(AuthError::CryptoTampered { context });
@@ -303,6 +337,11 @@ pub(crate) fn fill_random_nonzero(dest: &mut [u8]) -> Result<(), AuthError> {
     Ok(())
 }
 
+/// Compute the canonical standard-padded base64 encoded byte length for `raw_bytes`.
+const fn base64_encoded_len(raw_bytes: usize) -> usize {
+    raw_bytes.div_ceil(3).saturating_mul(4)
+}
+
 fn derive_key_and_nonce(
     master_key: &MasterKeyBytes,
     salt: &[u8; SALT_LEN],
@@ -387,6 +426,59 @@ mod tests {
         let sealed_row = cipher.seal_row(b"payload", aad).unwrap();
         assert!(matches!(
             cipher.unseal_bundle(&sealed_row, aad),
+            Err(AuthError::CryptoTampered { .. })
+        ));
+    }
+
+    #[test]
+    fn unseal_enforces_encoded_base64_bounds_before_decoding_and_accepts_exact_limits() {
+        let key = MasterKeyBytes::generate().unwrap();
+        let cipher = CredentialCipher::new(key);
+        let aad = row_aad("uuid-bounds", "anthropic", "api_key");
+
+        // Exact empty plaintext (tag-only 16-byte ciphertext -> 24 base64 chars) round-trips.
+        let empty_sealed = cipher.seal_row(b"", &aad).unwrap();
+        assert_eq!(empty_sealed.salt_b64.len(), base64_encoded_len(SALT_LEN));
+        assert_eq!(
+            empty_sealed.ciphertext_b64.len(),
+            base64_encoded_len(GCM_TAG_LEN)
+        );
+        assert!(cipher.unseal_row(&empty_sealed, &aad).unwrap().is_empty());
+
+        // Exact maximum row plaintext round-trips.
+        let max_plaintext = vec![0x5A_u8; MAX_ROW_PLAINTEXT_BYTES];
+        let max_sealed = cipher.seal_row(&max_plaintext, &aad).unwrap();
+        assert_eq!(
+            cipher.unseal_row(&max_sealed, &aad).unwrap().as_slice(),
+            max_plaintext.as_slice()
+        );
+
+        // Oversized salt_b64 and ciphertext_b64 (invalid or valid base64) fail closed immediately.
+        let oversized_salt = SealedPayload {
+            salt_b64: "A".repeat(base64_encoded_len(SALT_LEN) + 4),
+            ciphertext_b64: empty_sealed.ciphertext_b64.clone(),
+        };
+        assert!(matches!(
+            cipher.unseal_row(&oversized_salt, &aad),
+            Err(AuthError::CryptoTampered { .. })
+        ));
+
+        let oversized_row_ct = SealedPayload {
+            salt_b64: empty_sealed.salt_b64.clone(),
+            ciphertext_b64: "A"
+                .repeat(base64_encoded_len(MAX_ROW_PLAINTEXT_BYTES + GCM_TAG_LEN) + 4),
+        };
+        assert!(matches!(
+            cipher.unseal_row(&oversized_row_ct, &aad),
+            Err(AuthError::CryptoTampered { .. })
+        ));
+
+        let undersized_ct = SealedPayload {
+            salt_b64: empty_sealed.salt_b64,
+            ciphertext_b64: "AAAA".to_owned(),
+        };
+        assert!(matches!(
+            cipher.unseal_row(&undersized_ct, &aad),
             Err(AuthError::CryptoTampered { .. })
         ));
     }

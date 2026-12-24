@@ -662,3 +662,54 @@ async fn surfaces_revoked_grant_on_invalid_grant_refresh_and_exposes_all_builtin
         assert!(builtin_oauth_descriptor(&ProviderId::new(slug).unwrap()).is_some());
     }
 }
+
+#[tokio::test]
+async fn rejects_refresh_for_soft_disabled_oauth_credential_without_network_call() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = memory_store(Arc::clone(&clock));
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(SecretString::new("expired-disabled-token").unwrap())
+                    .with_refresh_token(SecretString::new("disabled-refresh").unwrap())
+                    .with_expires_at_unix_ms(1_699_000_000_000)
+                    .with_email("disabled@example.com"),
+            ),
+            true,
+        )
+        .unwrap();
+    assert!(
+        store
+            .disable_credential(meta.id, "operator_disabled")
+            .unwrap()
+    );
+
+    let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{"access_token":"should-never-be-fetched","expires_in":3600}"#,
+    )]));
+    let engine = OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    );
+
+    assert!(matches!(
+        engine.ensure_fresh_token(meta.id).await,
+        Err(AuthError::InvalidCredential(_))
+    ));
+    assert!(matches!(
+        engine.force_refresh_token(meta.id, None).await,
+        Err(AuthError::InvalidCredential(_))
+    ));
+    assert_eq!(transport.call_count(), 0);
+    assert_eq!(
+        store
+            .get_metadata(meta.id)
+            .unwrap()
+            .unwrap()
+            .disabled_reason
+            .as_deref(),
+        Some("operator_disabled")
+    );
+}

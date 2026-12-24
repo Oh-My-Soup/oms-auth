@@ -1,7 +1,10 @@
 //! Direct registration of unsealed credentials into [`ScopedHttpCredentialBroker`] returning ONLY
 //! opaque [`SecretHandleId`]s (`R19`, `CS-54`, `CS-56`).
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use oms_contracts::{CredentialScope, SecretHandleId};
 use oms_security_runtime::{BrokerSecretEntry, ScopedHttpCredentialBroker};
@@ -11,6 +14,11 @@ use crate::{
     secret::{CredentialSecret, SecretString, validate_header_name},
     types::{BrokerRegistrationSpec, BrokeredCredentialHandle, StoredCredentialMeta},
 };
+
+/// Monotonic registration generation ensuring distinct broker registrations of the same
+/// credential (across `provider_instance` values, specs, or token refreshes) never collide on an
+/// identical [`SecretHandleId`].
+static BROKER_HANDLE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Register `secret` directly into `broker` with strict origin, path, method, redirect, scope, and
 /// expiry bounds, returning ONLY opaque [`SecretHandleId`]s in [`BrokeredCredentialHandle`].
@@ -31,9 +39,12 @@ pub(crate) fn register_credential_secret_in_broker(
         ));
     }
 
-    let namespace = sanitize_handle_segment(spec.handle_namespace.as_deref().unwrap_or("oms-auth"));
-    let provider_seg = sanitize_handle_segment(meta.provider.as_str());
+    let namespace =
+        sanitize_handle_segment(spec.handle_namespace.as_deref().unwrap_or("oms-auth"), 32);
+    let provider_seg = sanitize_handle_segment(meta.provider.as_str(), 32);
+    let instance_seg = sanitize_handle_segment(&spec.provider_instance, 48);
     let uuid_prefix: String = meta.row_uuid.chars().take(12).collect();
+    let generation = BROKER_HANDLE_GENERATION.fetch_add(1, Ordering::Relaxed);
     let scope = CredentialScope {
         provider_instance: spec.provider_instance.clone(),
         account: meta.account_affinity.clone(),
@@ -73,10 +84,11 @@ pub(crate) fn register_credential_secret_in_broker(
         }
     };
 
-    let primary_handle = SecretHandleId::new(format!(
-        "{namespace}:{provider_seg}:{}:{uuid_prefix}",
+    let handle_base = format!(
+        "{namespace}:{provider_seg}:{instance_seg}:{}:{uuid_prefix}:g{generation}",
         meta.id.as_u64()
-    ))?;
+    );
+    let primary_handle = SecretHandleId::new(handle_base.clone())?;
 
     let mut primary_entry = BrokerSecretEntry::new(
         primary_handle.clone(),
@@ -98,11 +110,8 @@ pub(crate) fn register_credential_secret_in_broker(
     let mut registered_extras = Vec::new();
     for (header_name, header_secret) in extra_headers {
         let normalized_name = validate_header_name(header_name)?;
-        let header_seg = sanitize_handle_segment(&normalized_name);
-        let extra_handle = SecretHandleId::new(format!(
-            "{namespace}:{provider_seg}:{}:{uuid_prefix}:hdr:{header_seg}",
-            meta.id.as_u64()
-        ))?;
+        let header_seg = sanitize_handle_segment(&normalized_name, 48);
+        let extra_handle = SecretHandleId::new(format!("{handle_base}:hdr:{header_seg}"))?;
 
         let mut extra_entry = BrokerSecretEntry::new(
             extra_handle.clone(),
@@ -161,10 +170,10 @@ pub fn revoke_brokered_handle(
     revoked
 }
 
-fn sanitize_handle_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(64));
+fn sanitize_handle_segment(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
     for ch in raw.chars() {
-        if out.len() >= 64 {
+        if out.len() >= max_len {
             break;
         }
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {

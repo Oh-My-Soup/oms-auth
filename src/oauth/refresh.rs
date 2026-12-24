@@ -49,6 +49,7 @@ enum FlightResult {
         provider: ProviderId,
         reason: String,
     },
+    InvalidCredential(String),
     HttpFailure {
         status: Option<u16>,
         message: String,
@@ -66,6 +67,7 @@ impl FlightResult {
             Self::RefreshUnavailable { provider, reason } => {
                 Err(AuthError::OAuthRefreshUnavailable { provider, reason })
             }
+            Self::InvalidCredential(reason) => Err(AuthError::InvalidCredential(reason)),
             Self::HttpFailure { status, message } => Err(AuthError::OAuthHttp { status, message }),
             Self::Other(message) => Err(AuthError::OAuthHttp {
                 status: None,
@@ -84,6 +86,7 @@ impl FlightResult {
                 provider: provider.clone(),
                 reason: reason.clone(),
             },
+            AuthError::InvalidCredential(reason) => Self::InvalidCredential(reason.clone()),
             AuthError::OAuthHttp { status, message } => Self::HttpFailure {
                 status: *status,
                 message: message.clone(),
@@ -199,6 +202,11 @@ impl OAuthRefreshCoordinator {
         rejected_access_token: Option<&SecretString>,
     ) -> Result<RefreshOutcome, AuthError> {
         let (initial_meta, initial_secret) = self.store.load_secret(credential_id)?;
+        if let Some(reason) = &initial_meta.disabled_reason {
+            return Err(AuthError::InvalidCredential(format!(
+                "credential {credential_id} is disabled ({reason}) and cannot be refreshed"
+            )));
+        }
         let CredentialSecret::OAuth(ref initial_oauth) = initial_secret else {
             return Ok(RefreshOutcome {
                 meta: initial_meta,
@@ -309,6 +317,11 @@ impl OAuthRefreshCoordinator {
         force_refresh: bool,
     ) -> Result<StoredCredentialMeta, AuthError> {
         let (meta, secret) = self.store.load_secret(credential_id)?;
+        if let Some(reason) = &meta.disabled_reason {
+            return Err(AuthError::InvalidCredential(format!(
+                "credential {credential_id} is disabled ({reason}) and cannot be refreshed"
+            )));
+        }
         let CredentialSecret::OAuth(ref current) = secret else {
             return Ok(meta);
         };

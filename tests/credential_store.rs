@@ -5,10 +5,11 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use oms_auth::{
-    ApiKeySecret, AuthError, BrokerRegistrationSpec, CallbackAuthorizationCode, CredentialCipher,
-    CredentialSecret, CredentialStore, CustomHeadersSecret, DeviceCodeGrant, DeviceCodePrompt,
-    ImportMode, OAuthHttpRequest, OAuthHttpResponse, OAuthState, OAuthTokenSecret, PkcePair,
-    ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes, revoke_brokered_handle,
+    ApiKeySecret, AuthError, BUNDLE_FORMAT_VERSION, BrokerRegistrationSpec,
+    CallbackAuthorizationCode, CredentialCipher, CredentialSecret, CredentialStore,
+    CustomHeadersSecret, DeviceCodeGrant, DeviceCodePrompt, EncryptedCredentialBundle, ImportMode,
+    MAX_BUNDLE_PLAINTEXT_BYTES, OAuthHttpRequest, OAuthHttpResponse, OAuthState, OAuthTokenSecret,
+    PkcePair, ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes, revoke_brokered_handle,
 };
 use oms_contracts::{HttpBrokerRequest, RedirectPolicy};
 use oms_platform_user::vault::{MasterKeyBytes, MasterKeyStore, PrivateFileKeyStore};
@@ -665,4 +666,322 @@ fn redacts_every_secret_struct_in_debug_formatting() {
     }
     let now_clock = Arc::new(FixedClock::new(1_000));
     assert_eq!(now_clock.now_unix_ms(), 1_000);
+}
+
+#[test]
+fn rotates_master_key_concurrently_with_readers_and_writers_without_corruption() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let (store, key_store, db_path) = open_test_store(&dir, Arc::clone(&clock));
+    let store = Arc::new(store);
+
+    let initial = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::api_key(
+                ApiKeySecret::new(SecretString::new("sk-initial-concurrent").unwrap())
+                    .with_label("shared"),
+            ),
+            false,
+        )
+        .unwrap();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+
+    // Concurrent writer performing upsert + update_credential_secret + load_secret.
+    for worker_idx in 0..3_usize {
+        let store_ref = Arc::clone(&store);
+        let done_ref = Arc::clone(&done);
+        let shared_id = initial.id;
+        workers.push(std::thread::spawn(move || {
+            let mut iteration: u64 = 0;
+            while !done_ref.load(Ordering::Relaxed) {
+                iteration = iteration.saturating_add(1);
+                let label = format!("worker-{worker_idx}");
+                let secret = CredentialSecret::api_key(
+                    ApiKeySecret::new(
+                        SecretString::new(format!("sk-w{worker_idx}-iter-{iteration}")).unwrap(),
+                    )
+                    .with_label(label),
+                );
+                let meta = store_ref
+                    .upsert_credential(&ProviderId::openai_codex(), &secret, false)
+                    .unwrap();
+                let _ = store_ref.load_secret(meta.id).unwrap();
+                let updated = CredentialSecret::api_key(
+                    ApiKeySecret::new(
+                        SecretString::new(format!("sk-shared-u{worker_idx}-{iteration}")).unwrap(),
+                    )
+                    .with_label("shared"),
+                );
+                let _ = store_ref
+                    .update_credential_secret(shared_id, &updated)
+                    .unwrap();
+                let _ = store_ref.load_secret(shared_id).unwrap();
+            }
+        }));
+    }
+
+    // Repeatedly rotate master key on main thread while workers hammer the store.
+    for _ in 0..12 {
+        let report = store.rotate_master_key().unwrap();
+        assert!(report.resealed_rows >= 1);
+    }
+    done.store(true, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().unwrap();
+    }
+
+    // Every single row must decrypt cleanly both on live store and after reopening from disk.
+    let all_rows = store.list_all_metadata(None).unwrap();
+    assert_ne!(all_rows.len(), 0);
+    for meta in &all_rows {
+        store.load_secret(meta.id).unwrap();
+    }
+    drop(store);
+
+    let reopened = CredentialStore::open_with_clock(
+        &db_path,
+        key_store as Arc<dyn MasterKeyStore>,
+        VaultKeyLocator::default(),
+        clock,
+    )
+    .unwrap();
+    for meta in &all_rows {
+        reopened.load_secret(meta.id).unwrap();
+    }
+}
+
+#[test]
+fn rejects_oversized_hostile_bundle_fields_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let (store, _, _) = open_test_store(&dir, clock);
+    let bundle_key = MasterKeyBytes::generate().unwrap();
+
+    let oversized_salt_bundle = EncryptedCredentialBundle {
+        version: BUNDLE_FORMAT_VERSION,
+        exported_at_unix_ms: 1_700_000_000_000,
+        credential_count: 1,
+        salt_b64: "A".repeat(128),
+        ciphertext_b64: "A".repeat(32),
+    };
+    assert!(matches!(
+        store.import_bundle(&oversized_salt_bundle, &bundle_key, ImportMode::Merge),
+        Err(AuthError::CryptoTampered { .. })
+    ));
+
+    let oversized_ct_len = ((MAX_BUNDLE_PLAINTEXT_BYTES + 16).div_ceil(3) * 4) + 16;
+    let oversized_ct_bundle = EncryptedCredentialBundle {
+        version: BUNDLE_FORMAT_VERSION,
+        exported_at_unix_ms: 1_700_000_000_000,
+        credential_count: 1,
+        salt_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+        ciphertext_b64: "A".repeat(oversized_ct_len),
+    };
+    assert!(matches!(
+        store.import_bundle(&oversized_ct_bundle, &bundle_key, ImportMode::Merge),
+        Err(AuthError::CryptoTampered { .. })
+    ));
+}
+
+#[test]
+fn retries_wal_mode_switch_under_exclusive_lock_and_concurrent_opens() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("contended.db");
+    let vault_dir = dir.path().join("vault");
+    let key_store = Arc::new(PrivateFileKeyStore::new(vault_dir)) as Arc<dyn MasterKeyStore>;
+
+    // Create a rollback-journal database and hold an EXCLUSIVE transaction while opening
+    // `CredentialStore` on another thread, forcing `PRAGMA journal_mode = WAL` to retry.
+    let blocker = Connection::open(&db_path).unwrap();
+    blocker
+        .execute_batch("CREATE TABLE seed (id INTEGER PRIMARY KEY); BEGIN EXCLUSIVE;")
+        .unwrap();
+
+    let open_path = db_path.clone();
+    let open_ks = Arc::clone(&key_store);
+    let opener = std::thread::spawn(move || {
+        CredentialStore::open_with_clock(
+            &open_path,
+            open_ks,
+            VaultKeyLocator::default(),
+            Arc::new(FixedClock::new(1_700_000_000_000)),
+        )
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    blocker.execute_batch("COMMIT;").unwrap();
+    drop(blocker);
+
+    let store = opener.join().unwrap().unwrap();
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::api_key(ApiKeySecret::new(
+                SecretString::new("sk-wal-retry-ok").unwrap(),
+            )),
+            false,
+        )
+        .unwrap();
+    assert!(store.load_secret(meta.id).is_ok());
+
+    // Concurrent opens on a fresh database path must all succeed cleanly under CREATE_LOCK.
+    let fresh_path = dir.path().join("concurrent-create.db");
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let path_ref = fresh_path.clone();
+        let ks_ref = Arc::clone(&key_store);
+        handles.push(std::thread::spawn(move || {
+            CredentialStore::open_with_clock(
+                &path_ref,
+                ks_ref,
+                VaultKeyLocator::default(),
+                Arc::new(FixedClock::new(1_700_000_000_000)),
+            )
+            .unwrap()
+        }));
+    }
+    for handle in handles {
+        let concurrent_store = handle.join().unwrap();
+        assert!(concurrent_store.list_metadata(None).is_ok());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn restricts_sqlite_sidecar_permissions_and_refuses_symlinks() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let (store, key_store, db_path) = open_test_store(&dir, Arc::clone(&clock));
+
+    store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::api_key(ApiKeySecret::new(
+                SecretString::new("sk-sidecar-perms").unwrap(),
+            )),
+            false,
+        )
+        .unwrap();
+
+    let wal_path = dir.path().join("agent.db-wal");
+    let shm_path = dir.path().join("agent.db-shm");
+    assert!(wal_path.is_file());
+    assert!(shm_path.is_file());
+
+    // Loosen permissions on DB + sidecars, then open a second handle and confirm 0o600 is restored.
+    for path in [&db_path, &wal_path, &shm_path] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let _second = CredentialStore::open_with_clock(
+        &db_path,
+        Arc::clone(&key_store) as Arc<dyn MasterKeyStore>,
+        VaultKeyLocator::default(),
+        Arc::clone(&clock) as Arc<dyn oms_sdk::Clock>,
+    )
+    .unwrap();
+    for path in [&db_path, &wal_path, &shm_path] {
+        let mode = std::fs::symlink_metadata(path).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0o600 on {}", path.display());
+    }
+
+    // Symlinked DB path and symlinked sidecar path must both be refused fail-closed.
+    let target = dir.path().join("victim.txt");
+    std::fs::write(&target, b"untouched").unwrap();
+    let link_db = dir.path().join("linked.db");
+    symlink(&target, &link_db).unwrap();
+    assert!(matches!(
+        CredentialStore::open_with_clock(
+            &link_db,
+            Arc::clone(&key_store) as Arc<dyn MasterKeyStore>,
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn oms_sdk::Clock>,
+        ),
+        Err(AuthError::Database { .. })
+    ));
+
+    let sidecar_db = dir.path().join("sidecar-victim.db");
+    let sidecar_wal_link = dir.path().join("sidecar-victim.db-wal");
+    symlink(&target, &sidecar_wal_link).unwrap();
+    assert!(matches!(
+        CredentialStore::open_with_clock(
+            &sidecar_db,
+            key_store as Arc<dyn MasterKeyStore>,
+            VaultKeyLocator::default(),
+            clock,
+        ),
+        Err(AuthError::Database { .. })
+    ));
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+}
+
+#[test]
+fn registers_distinct_broker_handles_for_same_credential_across_provider_instances() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let (store, _, _) = open_test_store(&dir, clock);
+
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::api_key(ApiKeySecret::new(
+                SecretString::new("sk-shared-between-instances").unwrap(),
+            )),
+            false,
+        )
+        .unwrap();
+
+    let epochs = LiveEpochFence::default();
+    let broker = ScopedHttpCredentialBroker::new(epochs).unwrap();
+    let spec_primary = BrokerRegistrationSpec::bearer(
+        "oms/provider-anthropic-primary",
+        vec!["https://api.anthropic.com".to_owned()],
+    );
+    let spec_secondary = BrokerRegistrationSpec::bearer(
+        "oms/provider-anthropic-secondary",
+        vec!["https://api.anthropic.com".to_owned()],
+    );
+
+    let handle_primary = store
+        .register_in_broker(meta.id, &broker, &spec_primary)
+        .unwrap();
+    let handle_secondary = store
+        .register_in_broker(meta.id, &broker, &spec_secondary)
+        .unwrap();
+
+    assert_ne!(handle_primary.secret_handle, handle_secondary.secret_handle);
+    // Revoking primary handle must NOT revoke secondary handle.
+    assert_eq!(revoke_brokered_handle(&broker, &handle_primary), 1);
+    assert_eq!(revoke_brokered_handle(&broker, &handle_secondary), 1);
+}
+
+#[test]
+fn preserves_disabled_reason_when_updating_credential_secret() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let (store, _, _) = open_test_store(&dir, clock);
+
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::api_key(ApiKeySecret::new(SecretString::new("sk-v1").unwrap())),
+            false,
+        )
+        .unwrap();
+    assert!(store.disable_credential(meta.id, "admin_revoked").unwrap());
+
+    let updated = store
+        .update_credential_secret(
+            meta.id,
+            &CredentialSecret::api_key(ApiKeySecret::new(SecretString::new("sk-v2").unwrap())),
+        )
+        .unwrap();
+    assert_eq!(updated.disabled_reason.as_deref(), Some("admin_revoked"));
+    assert_eq!(store.list_metadata(None).unwrap().len(), 0);
 }

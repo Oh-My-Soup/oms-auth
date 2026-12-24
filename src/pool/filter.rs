@@ -29,6 +29,7 @@ pub const MAX_ACCOUNTS_PER_PROVIDER_POOL: usize = 256;
 /// - Providers PRESENT in `allowed_by_provider` are restricted strictly to the listed
 ///   [`AccountIdentityKey`] values; an empty set permits NO accounts (fail closed).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
 pub struct AccountPoolFilter {
     allowed_by_provider: BTreeMap<ProviderId, BTreeSet<AccountIdentityKey>>,
 }
@@ -166,6 +167,7 @@ impl<'de> Deserialize<'de> for AccountPoolFilter {
 /// Fails closed on malformed agent names, provider IDs, or identity keys so misconfiguration can
 /// never silently widen a restricted subagent to all accounts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
 pub struct AgentAccountPools {
     pools: BTreeMap<String, AccountPoolFilter>,
 }
@@ -224,12 +226,22 @@ impl<'de> Deserialize<'de> for AgentAccountPools {
         D: Deserializer<'de>,
     {
         let raw: BTreeMap<String, Option<AccountPoolFilter>> = BTreeMap::deserialize(deserializer)?;
+        if raw.len() > MAX_AGENT_POOL_ENTRIES {
+            return Err(serde::de::Error::custom(format!(
+                "task.agentAccountPools exceeds max {MAX_AGENT_POOL_ENTRIES} agent entries"
+            )));
+        }
         let mut result = Self::new();
         for (agent_name, maybe_filter) in raw {
-            if let Some(filter) = maybe_filter {
-                result
-                    .set_agent_pool(agent_name, filter)
-                    .map_err(serde::de::Error::custom)?;
+            match maybe_filter {
+                Some(filter) => {
+                    result
+                        .set_agent_pool(agent_name, filter)
+                        .map_err(serde::de::Error::custom)?;
+                }
+                None => {
+                    validate_agent_name(&agent_name).map_err(serde::de::Error::custom)?;
+                }
             }
         }
         Ok(result)
@@ -320,5 +332,51 @@ mod tests {
 
         let invalid = r#"{"reviewer":{"anthropic":["  padded@example.com  "]}}"#;
         assert!(serde_json::from_str::<AgentAccountPools>(invalid).is_err());
+    }
+
+    #[test]
+    fn pool_filter_and_agent_pools_round_trip_through_flat_json() {
+        let anthropic = ProviderId::anthropic();
+        let openai = ProviderId::openai_codex();
+        let acct_a = AccountIdentityKey::new("email:a@example.com|org:1").unwrap();
+        let acct_b = AccountIdentityKey::new("email:b@example.com|org:2").unwrap();
+
+        let mut filter =
+            AccountPoolFilter::for_provider(anthropic.clone(), [acct_a.clone()]).unwrap();
+        filter
+            .insert_provider_restriction(openai.clone(), [])
+            .unwrap();
+
+        let filter_json = serde_json::to_string(&filter).unwrap();
+        assert_eq!(
+            filter_json,
+            r#"{"anthropic":["email:a@example.com|org:1"],"openai-codex":[]}"#
+        );
+        let decoded_filter: AccountPoolFilter = serde_json::from_str(&filter_json).unwrap();
+        assert_eq!(decoded_filter, filter);
+        assert!(decoded_filter.is_restricted(&openai));
+        assert!(!decoded_filter.allows(&openai, &acct_b));
+
+        let mut pools = AgentAccountPools::new();
+        pools.set_agent_pool("reviewer", filter.clone()).unwrap();
+        let pools_json = serde_json::to_string(&pools).unwrap();
+        assert_eq!(
+            pools_json,
+            r#"{"reviewer":{"anthropic":["email:a@example.com|org:1"],"openai-codex":[]}}"#
+        );
+        let decoded_pools: AgentAccountPools = serde_json::from_str(&pools_json).unwrap();
+        assert_eq!(decoded_pools, pools);
+
+        // Null entries still validate agent_name fail-closed.
+        for bad_null in [
+            r#"{"":null}"#,
+            r#"{" padded ":null}"#,
+            "{\"ctrl\\nname\":null}",
+        ] {
+            assert!(
+                serde_json::from_str::<AgentAccountPools>(bad_null).is_err(),
+                "expected invalid null entry {bad_null} to fail closed"
+            );
+        }
     }
 }

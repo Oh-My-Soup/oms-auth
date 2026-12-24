@@ -34,7 +34,7 @@ use self::{
         list_meta_locked, load_secret_locked, seal_secret_for_row, unseal_all_rows_locked,
         upsert_row_locked,
     },
-    schema::{db_error, initialize_connection, prepare_private_db_path},
+    schema::{db_error, harden_sqlite_db_files, initialize_connection, prepare_private_db_path},
 };
 pub use self::{
     broker::revoke_brokered_handle,
@@ -142,9 +142,10 @@ impl CredentialStore {
             key_store.load_or_create_key(&vault_locator.service, &vault_locator.account)?;
         let cipher = CredentialCipher::new(master_key);
         let fingerprint = cipher.key_fingerprint()?;
-        let connection =
+        let mut connection =
             Connection::open(path).map_err(|error| db_error("open SQLite file", &error))?;
-        initialize_connection(&connection, true, &fingerprint)?;
+        initialize_connection(&mut connection, true, &fingerprint)?;
+        harden_sqlite_db_files(path)?;
         Ok(Self {
             connection: Mutex::new(connection),
             cipher: RwLock::new(cipher),
@@ -185,9 +186,9 @@ impl CredentialStore {
             key_store.load_or_create_key(&vault_locator.service, &vault_locator.account)?;
         let cipher = CredentialCipher::new(master_key);
         let fingerprint = cipher.key_fingerprint()?;
-        let connection = Connection::open_in_memory()
+        let mut connection = Connection::open_in_memory()
             .map_err(|error| db_error("open in-memory SQLite", &error))?;
-        initialize_connection(&connection, false, &fingerprint)?;
+        initialize_connection(&mut connection, false, &fingerprint)?;
         Ok(Self {
             connection: Mutex::new(connection),
             cipher: RwLock::new(cipher),
@@ -297,7 +298,6 @@ impl CredentialStore {
                      scopes_json = ?9,
                      custom_header_names_json = ?10,
                      expires_at_unix_ms = ?11,
-                     disabled_reason = NULL,
                      updated_at_unix_ms = ?12
                  WHERE id = ?13",
                 params![
@@ -686,19 +686,21 @@ impl CredentialStore {
                 .commit()
                 .map_err(|error| db_error("commit master key rotation transaction", &error))?;
 
+            // Swap the active cipher BEFORE releasing `connection` (preserving global lock order
+            // `connection` -> `cipher`) so no concurrent writer or reader can observe the committed
+            // re-sealed DB while still using `previous_cipher`.
+            *self.cipher.write().unwrap_or_else(PoisonError::into_inner) = next_cipher;
+
             Ok((resealed_count, next_gen))
         })();
 
         match commit_result {
-            Ok((resealed_rows, key_generation)) => {
-                *self.cipher.write().unwrap_or_else(PoisonError::into_inner) = next_cipher;
-                Ok(KeyRotationReport {
-                    resealed_rows,
-                    previous_key_fingerprint,
-                    new_key_fingerprint,
-                    key_generation,
-                })
-            }
+            Ok((resealed_rows, key_generation)) => Ok(KeyRotationReport {
+                resealed_rows,
+                previous_key_fingerprint,
+                new_key_fingerprint,
+                key_generation,
+            }),
             Err(error) => {
                 // Best-effort rollback of the vault entry back to the previous master key.
                 #[expect(

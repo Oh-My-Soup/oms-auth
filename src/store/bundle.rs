@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize as _;
 
 use crate::{
-    crypto::{CredentialCipher, SealedPayload, bundle_aad},
+    crypto::{CredentialCipher, bundle_aad},
     error::AuthError,
     secret::{CredentialKind, CredentialSecret},
     store::PlaintextPayload,
@@ -133,11 +133,7 @@ pub(crate) fn open_bundle_entries(
         bundle.exported_at_unix_ms,
         bundle.credential_count,
     );
-    let sealed = SealedPayload {
-        salt_b64: bundle.salt_b64.clone(),
-        ciphertext_b64: bundle.ciphertext_b64.clone(),
-    };
-    let decrypted = cipher.unseal_bundle(&sealed, &aad)?;
+    let decrypted = cipher.unseal_bundle_parts(&bundle.salt_b64, &bundle.ciphertext_b64, &aad)?;
     let inner: BundleInnerPayload = serde_json::from_slice(decrypted.as_slice()).map_err(|_| {
         AuthError::InvalidBundle("decrypted bundle payload was malformed JSON".to_owned())
     })?;

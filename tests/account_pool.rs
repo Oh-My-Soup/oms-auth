@@ -759,3 +759,479 @@ fn previews_routing_without_side_effects_in_dry_balance_and_attenuates_subagent_
     let fatal_err: CascadeError<&str> = CascadeError::Fatal("non-auth");
     assert!(matches!(fatal_err, CascadeError::Fatal("non-auth")));
 }
+
+#[test]
+fn preserves_explicit_session_pin_under_subagent_filter_and_cooldown_blocks() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = open_file_store(&dir, Arc::clone(&clock));
+    let pool = AccountPoolManager::new(Arc::clone(&store));
+    let provider = ProviderId::anthropic();
+    let session_id = SessionId::new(88);
+
+    let acct_a = add_oauth_account(&store, &provider, "a@ex.com", "org-a", "ta", "ra");
+    let acct_b = add_oauth_account(&store, &provider, "b@ex.com", "org-b", "tb", "rb");
+
+    let pin = pool
+        .pin_session_account(&provider, session_id, &acct_a.account_affinity, None)
+        .unwrap();
+    assert!(pin.explicit_pin);
+
+    // 1. Subagent calling select_account with a pool_filter excluding acct_a MUST NOT clobber
+    //    the parent session's explicit pin on acct_a!
+    let subagent_filter =
+        AccountPoolFilter::for_provider(provider.clone(), [acct_b.identity_key.clone()]).unwrap();
+    let subagent_selected = pool
+        .select_account(
+            &provider,
+            &SelectionOptions::for_session(session_id).with_pool_filter(subagent_filter),
+        )
+        .unwrap();
+    assert_eq!(subagent_selected.meta.id, acct_b.id);
+
+    let after_subagent = pool
+        .session_affinity(&provider, session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_subagent.credential_id, acct_a.id);
+    assert!(after_subagent.explicit_pin);
+    assert_eq!(after_subagent.pin_generation, pin.pin_generation);
+
+    // 2. When acct_a has a brief model-scoped cooldown block, selecting a fallback account for
+    //    that model MUST NOT demote or overwrite the explicit pin!
+    pool.record_cooldown_block(
+        acct_a.id,
+        &provider,
+        &BlockScope::Model("claude-opus".to_owned()),
+        60_000,
+        "model_429",
+        true,
+    )
+    .unwrap();
+    let fallback = pool
+        .select_account(
+            &provider,
+            &SelectionOptions::for_session(session_id).with_model_id("claude-opus"),
+        )
+        .unwrap();
+    assert_eq!(fallback.meta.id, acct_b.id);
+
+    let after_fallback = pool
+        .session_affinity(&provider, session_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_fallback.credential_id, acct_a.id);
+    assert!(after_fallback.explicit_pin);
+
+    // Another model (or after cooldown expires) immediately honors the preserved explicit pin.
+    let other_model = pool
+        .select_account(
+            &provider,
+            &SelectionOptions::for_session(session_id).with_model_id("claude-sonnet"),
+        )
+        .unwrap();
+    assert_eq!(other_model.meta.id, acct_a.id);
+    assert_eq!(
+        other_model.reason,
+        DryBalanceSelectionReason::ExplicitSessionPin
+    );
+}
+
+#[tokio::test]
+async fn fails_fast_without_spurious_refresh_or_blocks_when_broker_registration_fails() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = open_file_store(&dir, Arc::clone(&clock));
+    let provider = ProviderId::anthropic();
+
+    let acct_1 = add_oauth_account(&store, &provider, "one@ex.com", "org-1", "t1", "r1");
+    let acct_2 = add_oauth_account(&store, &provider, "two@ex.com", "org-2", "t2", "r2");
+
+    let transport = Arc::new(QueuedOAuthTransport::new(vec![json_ok(
+        r#"{"access_token":"should-not-refresh","expires_in":3600}"#,
+    )]));
+    let oauth = Arc::new(OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    ));
+    let pool = AccountPoolManager::with_oauth(Arc::clone(&store), oauth);
+
+    let epochs = LiveEpochFence::default();
+    let broker = ScopedHttpCredentialBroker::new(epochs).unwrap();
+    // Invalid spec (empty allowed_origins) causes register_in_broker to fail.
+    let invalid_spec = BrokerRegistrationSpec::bearer("oms/provider-anthropic", Vec::new());
+
+    let mut attempt_calls = 0_usize;
+    let err = pool
+        .execute_brokered_with_cascade(
+            &provider,
+            &SelectionOptions::default(),
+            &AuthCascadeConfig::default(),
+            &broker,
+            &invalid_spec,
+            |_handle, _attempt| {
+                attempt_calls += 1;
+                async { CascadeAttemptOutcome::<(), ()>::Success(()) }
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        err,
+        CascadeError::Auth(AuthError::InvalidCredential(_))
+    ));
+    assert_eq!(attempt_calls, 0);
+    assert_eq!(transport.call_count(), 0);
+    assert_eq!(pool.active_blocks(&provider).unwrap().len(), 0);
+
+    // Neither healthy account was penalized or blocked.
+    let report = pool
+        .dry_balance(&provider, &DryBalanceOptions::default())
+        .unwrap();
+    for candidate in &report.candidates {
+        assert!(!candidate.blocked);
+        assert!((candidate.health_score - 1.0).abs() < 1e-9);
+    }
+
+    // Tamper acct_2's ciphertext in SQLite, then run a brokered cascade where acct_1 gets 429
+    // and rotates to acct_2: acct_1's handle must be revoked (not leaked) and acct_2 must fail
+    // fast with CryptoTampered without spurious refresh or Auth block.
+    let raw_conn = rusqlite::Connection::open(dir.path().join("agent.db")).unwrap();
+    raw_conn
+        .execute(
+            "UPDATE auth_credentials SET sealed_data = 'tampered' WHERE id = ?1",
+            [i64::try_from(acct_2.id.as_u64()).unwrap()],
+        )
+        .unwrap();
+    drop(raw_conn);
+
+    let valid_spec = BrokerRegistrationSpec::bearer(
+        "oms/provider-anthropic",
+        vec!["https://api.anthropic.com".to_owned()],
+    );
+    let captured_first_handle = Arc::new(Mutex::new(None));
+    let captured_ref = Arc::clone(&captured_first_handle);
+    let tamper_err = pool
+        .execute_brokered_with_cascade(
+            &provider,
+            &SelectionOptions::default(),
+            &AuthCascadeConfig::default(),
+            &broker,
+            &valid_spec,
+            |handle, _attempt| {
+                *captured_ref.lock().unwrap() = Some(handle);
+                async {
+                    CascadeAttemptOutcome::<(), ()>::AuthFailure(
+                        AuthFailureSignal::rate_limited_429(BTreeMap::new()),
+                    )
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        tamper_err,
+        CascadeError::Auth(AuthError::CryptoTampered { .. })
+    ));
+    let first_handle = captured_first_handle.lock().unwrap().clone().unwrap();
+    assert!(!broker.revoke_secret(&first_handle.secret_handle));
+    assert_eq!(transport.call_count(), 0);
+    assert!(
+        !pool
+            .active_blocks(&provider)
+            .unwrap()
+            .iter()
+            .any(|blk| blk.credential_id == acct_2.id)
+    );
+    assert_ne!(acct_1.id, acct_2.id);
+}
+
+#[tokio::test]
+async fn revokes_pre_refresh_handle_on_same_account_401_brokered_cascade() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = open_file_store(&dir, Arc::clone(&clock));
+    let provider = ProviderId::anthropic();
+
+    let acct_1 = add_oauth_account(&store, &provider, "one@ex.com", "org-1", "old-tok", "ref-1");
+
+    let transport = Arc::new(QueuedOAuthTransport::new(vec![json_ok(
+        r#"{"access_token":"fresh-tok","refresh_token":"ref-2","expires_in":3600}"#,
+    )]));
+    let oauth = Arc::new(OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    ));
+    let pool = AccountPoolManager::with_oauth(Arc::clone(&store), oauth);
+
+    let epochs = LiveEpochFence::default();
+    let broker = ScopedHttpCredentialBroker::new(epochs).unwrap();
+    let spec = BrokerRegistrationSpec::bearer(
+        "oms/provider-anthropic",
+        vec!["https://api.anthropic.com".to_owned()],
+    );
+
+    let seen_handles = Arc::new(Mutex::new(Vec::new()));
+    let seen_ref = Arc::clone(&seen_handles);
+    let outcome = pool
+        .execute_brokered_with_cascade(
+            &provider,
+            &SelectionOptions::default(),
+            &AuthCascadeConfig::default(),
+            &broker,
+            &spec,
+            |handle, attempt| {
+                seen_ref.lock().unwrap().push(handle.clone());
+                async move {
+                    if attempt == 1 {
+                        CascadeAttemptOutcome::AuthFailure(AuthFailureSignal::unauthorized_401())
+                    } else {
+                        CascadeAttemptOutcome::<_, ()>::Success(handle)
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome.final_meta.id, acct_1.id);
+    assert_eq!(outcome.refreshed_credentials, vec![acct_1.id]);
+    let handles = seen_handles.lock().unwrap().clone();
+    assert_eq!(handles.len(), 2);
+    assert_ne!(handles[0].secret_handle, handles[1].secret_handle);
+    // Pre-refresh handle MUST already have been revoked when Attempt 2 registered the new handle.
+    assert!(!broker.revoke_secret(&handles[0].secret_handle));
+    assert!(broker.revoke_secret(&handles[1].secret_handle));
+}
+
+#[test]
+fn preserves_winning_block_metadata_and_parses_long_retry_after_strictly() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = open_file_store(&dir, Arc::clone(&clock));
+    let pool = AccountPoolManager::new(Arc::clone(&store));
+    let provider = ProviderId::openai_codex();
+
+    let acct = add_oauth_account(&store, &provider, "blk@ex.com", "org-1", "t1", "r1");
+
+    let long_block = pool
+        .record_cooldown_block(
+            acct.id,
+            &provider,
+            &BlockScope::RateLimit,
+            300_000,
+            "http_429_server_retry_after",
+            true,
+        )
+        .unwrap();
+    assert_eq!(long_block.reason, "http_429_server_retry_after");
+    assert!(long_block.provider_timed);
+
+    // Shorter incoming block must keep existing deadline, reason, AND provider_timed in return value!
+    let merged = pool
+        .record_cooldown_block(
+            acct.id,
+            &provider,
+            &BlockScope::RateLimit,
+            30_000,
+            "shorter_fallback_guess",
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        merged.blocked_until_unix_ms,
+        long_block.blocked_until_unix_ms
+    );
+    assert_eq!(merged.reason, "http_429_server_retry_after");
+    assert!(merged.provider_timed);
+
+    // Retry-After > 120s must NOT be silently truncated to 120s.
+    let one_hour_headers = BTreeMap::from([("Retry-After".to_owned(), "3600".to_owned())]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&one_hour_headers, 1_445_412_480_000, 60_000),
+        (3_600_000, true)
+    );
+
+    // IMF-fixdate 2 hours ahead of 2015-10-21T07:28:00Z (1_445_412_480_000 ms).
+    let two_hour_date_headers = BTreeMap::from([(
+        "Retry-After".to_owned(),
+        "Wed, 21 Oct 2015 09:28:00 GMT".to_owned(),
+    )]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&two_hour_date_headers, 1_445_412_480_000, 60_000),
+        (7_200_000, true)
+    );
+
+    // retry-after-ms > 120s is honored up to HARD_MAX_COOLDOWN_MS.
+    let five_min_ms_headers =
+        BTreeMap::from([("retry-after-ms".to_owned(), " \t300000\t ".to_owned())]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&five_min_ms_headers, 1_700_000_000_000, 60_000),
+        (300_000, true)
+    );
+
+    // Malformed / injected retry-after-ms and Retry-After values (signs, CRLF, controls) fail closed.
+    for malformed in [
+        "+5000",
+        "5000\r\nX-Injected: 1",
+        "5000\n",
+        "\x0c5000",
+        "-5000",
+    ] {
+        let bad_ms = BTreeMap::from([("retry-after-ms".to_owned(), malformed.to_owned())]);
+        assert_eq!(
+            compute_rate_limit_cooldown_ms(&bad_ms, 1_700_000_000_000, 60_000),
+            (60_000, false),
+            "expected malformed retry-after-ms {malformed:?} to be rejected"
+        );
+        let bad_std = BTreeMap::from([("Retry-After".to_owned(), malformed.to_owned())]);
+        assert_eq!(
+            compute_rate_limit_cooldown_ms(&bad_std, 1_700_000_000_000, 60_000),
+            (60_000, false),
+            "expected malformed Retry-After {malformed:?} to be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reports_accurate_earliest_retry_at_across_filters_models_and_multi_scope_blocks() {
+    let dir = TempDir::new().unwrap();
+    let base_ms = 1_700_000_000_000_u64;
+    let clock = Arc::new(FixedClock::new(base_ms));
+    let store = open_file_store(&dir, Arc::clone(&clock));
+    let pool = AccountPoolManager::new(Arc::clone(&store));
+    let provider = ProviderId::anthropic();
+
+    let excluded_acct = add_oauth_account(&store, &provider, "excl@ex.com", "org-0", "t0", "r0");
+    let acct_1 = add_oauth_account(&store, &provider, "one@ex.com", "org-1", "t1", "r1");
+    let acct_2 = add_oauth_account(&store, &provider, "two@ex.com", "org-2", "t2", "r2");
+
+    // Excluded account has a very short 5s block — must NEVER leak into filtered recovery time!
+    pool.record_cooldown_block(
+        excluded_acct.id,
+        &provider,
+        &BlockScope::RateLimit,
+        5_000,
+        "excluded_short",
+        true,
+    )
+    .unwrap();
+
+    // acct_1 has an unrelated model block (10s on "other-model") AND will get a 300s block on
+    // "target-model" plus a 60s RateLimit block -> effective deadline for acct_1 on "target-model"
+    // is max(300s, 60s) = 300s (NOT 60s and NOT 10s!).
+    pool.record_cooldown_block(
+        acct_1.id,
+        &provider,
+        &BlockScope::Model("other-model".to_owned()),
+        10_000,
+        "other_model",
+        true,
+    )
+    .unwrap();
+
+    let filter = AccountPoolFilter::for_provider(
+        provider.clone(),
+        [acct_1.identity_key.clone(), acct_2.identity_key.clone()],
+    )
+    .unwrap();
+    let options = SelectionOptions::default()
+        .with_pool_filter(filter)
+        .with_model_id("target-model");
+
+    let err = pool
+        .execute_with_cascade(
+            &provider,
+            &options,
+            &AuthCascadeConfig::default(),
+            |meta, _attempt| async move {
+                let retry_after = if meta.id == acct_1.id { "300" } else { "120" };
+                let headers = BTreeMap::from([("Retry-After".to_owned(), retry_after.to_owned())]);
+                CascadeAttemptOutcome::<(), ()>::AuthFailure(AuthFailureSignal::rate_limited_429(
+                    headers,
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+
+    match err {
+        CascadeError::Auth(AuthError::PoolExhausted {
+            earliest_retry_at_unix_ms,
+            last_status,
+            ..
+        }) => {
+            assert_eq!(last_status, Some(429));
+            assert_eq!(earliest_retry_at_unix_ms, Some(base_ms + 120_000));
+        }
+        other => panic!("expected PoolExhausted, got {other:?}"),
+    }
+
+    // Add a shorter 60s RateLimit block onto acct_1 (which still has its 300s Model("target-model")
+    // block) and confirm direct select_account returns min(max(300s, 60s), 120s) = 120s, NOT 60s!
+    pool.record_cooldown_block(
+        acct_1.id,
+        &provider,
+        &BlockScope::RateLimit,
+        60_000,
+        "shorter_rate_limit_scope",
+        true,
+    )
+    .unwrap();
+    let exhausted = pool.select_account(&provider, &options).unwrap_err();
+    assert!(matches!(
+        exhausted,
+        AuthError::PoolExhausted {
+            earliest_retry_at_unix_ms: Some(retry_at),
+            ..
+        } if retry_at == base_ms + 120_000
+    ));
+}
+
+#[test]
+fn sanitizes_non_finite_sqlite_usage_and_policy_values_during_ranking() {
+    let dir = TempDir::new().unwrap();
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = open_file_store(&dir, Arc::clone(&clock));
+    let pool = AccountPoolManager::new(Arc::clone(&store));
+    let provider = ProviderId::anthropic();
+
+    let acct_1 = add_oauth_account(&store, &provider, "inf@ex.com", "org-1", "t1", "r1");
+    let acct_2 = add_oauth_account(&store, &provider, "ok@ex.com", "org-2", "t2", "r2");
+
+    // Inject non-finite IEEE REAL values directly into SQLite (1e999 -> +Inf, -1e999 -> -Inf).
+    let raw_conn = rusqlite::Connection::open(dir.path().join("agent.db")).unwrap();
+    raw_conn
+        .execute(
+            "INSERT INTO account_usage_snapshots
+             (credential_id, usage_pct, primary_window_usage_pct, secondary_window_usage_pct, health_score, measured_at_unix_ms)
+             VALUES (?1, 1e999, -1e999, NULL, 1e999, 1700000000000)",
+            [i64::try_from(acct_1.id.as_u64()).unwrap()],
+        )
+        .unwrap();
+    raw_conn
+        .execute(
+            "INSERT INTO account_policies
+             (provider, identity_key, priority, reserve_pct, disabled, updated_at_unix_ms)
+             VALUES (?1, ?2, 0, 1e999, 0, 1700000000000)",
+            rusqlite::params![provider.as_str(), acct_1.identity_key.as_str()],
+        )
+        .unwrap();
+    drop(raw_conn);
+
+    let report = pool
+        .dry_balance(&provider, &DryBalanceOptions::default())
+        .unwrap();
+    assert_eq!(report.candidates.len(), 2);
+    for candidate in &report.candidates {
+        assert!(candidate.health_score.is_finite());
+        assert!(candidate.reserve_pct.is_finite());
+        assert!(candidate.estimated_weight_pct.is_finite());
+        if let Some(usage) = candidate.usage_pct {
+            assert!(usage.is_finite());
+        }
+    }
+    assert_ne!(acct_1.id, acct_2.id);
+}

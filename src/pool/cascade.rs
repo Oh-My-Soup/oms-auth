@@ -231,6 +231,12 @@ struct FailureCooldownUpdate<'ctx> {
     provider_timed: bool,
     health_penalty: f64,
     session_id: Option<SessionId>,
+    pool_filtered: bool,
+}
+
+enum BrokerAttemptError<E> {
+    Registration(AuthError),
+    Caller(E),
 }
 
 impl AccountPoolManager {
@@ -282,7 +288,10 @@ impl AccountPoolManager {
             if attempts >= max_attempts {
                 return Err(CascadeError::Auth(AuthError::PoolExhausted {
                     provider: provider.clone(),
-                    earliest_retry_at_unix_ms: self.earliest_recovery_ms(provider).ok().flatten(),
+                    earliest_retry_at_unix_ms: self
+                        .earliest_recovery_ms_for_options(provider, options)
+                        .ok()
+                        .flatten(),
                     last_status,
                 }));
             }
@@ -290,7 +299,7 @@ impl AccountPoolManager {
 
             match attempt_fn(current_meta.clone(), attempts).await {
                 CascadeAttemptOutcome::Success(value) => {
-                    if options.record_affinity {
+                    if options.record_affinity && options.pool_filter.is_none() {
                         if let Some(session_id) = options.session_id {
                             #[expect(
                                 clippy::let_underscore_must_use,
@@ -362,6 +371,7 @@ impl AccountPoolManager {
                                 provider_timed: false,
                                 health_penalty: config.health_penalty(),
                                 session_id: options.session_id,
+                                pool_filtered: options.pool_filter.is_some(),
                             });
                         }
                         CascadeFailureAction::RotatePolicyDenial => {
@@ -374,6 +384,7 @@ impl AccountPoolManager {
                                 provider_timed: false,
                                 health_penalty: config.health_penalty(),
                                 session_id: options.session_id,
+                                pool_filtered: options.pool_filter.is_some(),
                             });
                         }
                         CascadeFailureAction::RotateRateLimit => {
@@ -398,6 +409,7 @@ impl AccountPoolManager {
                                 provider_timed,
                                 health_penalty: config.health_penalty() * 0.5,
                                 session_id: options.session_id,
+                                pool_filtered: options.pool_filter.is_some(),
                             });
                         }
                         CascadeFailureAction::NonAuthFailure => {
@@ -421,7 +433,7 @@ impl AccountPoolManager {
                                 return Err(CascadeError::Auth(AuthError::PoolExhausted {
                                     provider: provider.clone(),
                                     earliest_retry_at_unix_ms: self
-                                        .earliest_recovery_ms(provider)
+                                        .earliest_recovery_ms_for_options(provider, options)
                                         .ok()
                                         .flatten(),
                                     last_status,
@@ -435,13 +447,14 @@ impl AccountPoolManager {
                             });
                             current_meta = next_account.meta;
                         }
-                        Err(AuthError::PoolExhausted {
-                            earliest_retry_at_unix_ms,
-                            ..
-                        }) => {
+                        Err(AuthError::PoolExhausted { .. }) => {
+                            let earliest_retry = self
+                                .earliest_recovery_ms_for_options(provider, options)
+                                .ok()
+                                .flatten();
                             return Err(CascadeError::Auth(AuthError::PoolExhausted {
                                 provider: provider.clone(),
-                                earliest_retry_at_unix_ms,
+                                earliest_retry_at_unix_ms: earliest_retry,
                                 last_status,
                             }));
                         }
@@ -455,6 +468,10 @@ impl AccountPoolManager {
     /// Execute an async brokered operation through the 401/403/429 cascade, registering each
     /// selected or refreshed credential into [`ScopedHttpCredentialBroker`] and handing ONLY an
     /// opaque [`BrokeredCredentialHandle`] to `attempt_fn` (revoking rotated/stale handles).
+    ///
+    /// Broker registration errors (such as an invalid [`BrokerRegistrationSpec`], tampered row, or
+    /// broker policy failure) fail fast as [`CascadeError::Auth`] without triggering spurious
+    /// OAuth refreshes, cooldown blocks, or health penalties.
     pub async fn execute_brokered_with_cascade<T, E, F, Fut>(
         &self,
         provider: &ProviderId,
@@ -471,10 +488,10 @@ impl AccountPoolManager {
         let mut previous_handle: Option<BrokeredCredentialHandle> = None;
         let result = self
             .execute_with_cascade(provider, options, config, |meta, attempt| {
+                // Always revoke any previous attempt's handle (including pre-refresh handles on
+                // same-account 401 retries, since every registration mints a unique handle ID).
                 if let Some(old_handle) = previous_handle.take() {
-                    if old_handle.credential_id != meta.id {
-                        revoke_brokered_handle(broker, &old_handle);
-                    }
+                    revoke_brokered_handle(broker, &old_handle);
                 }
                 let registration = self.store.register_in_broker(meta.id, broker, spec);
                 if let Ok(ref handle) = registration {
@@ -486,10 +503,20 @@ impl AccountPoolManager {
                 };
                 async move {
                     match fut {
-                        Ok(future) => future.await,
-                        Err(error) => CascadeAttemptOutcome::AuthFailure(
-                            AuthFailureSignal::unauthorized_401().with_reason(error.to_string()),
-                        ),
+                        Ok(future) => match future.await {
+                            CascadeAttemptOutcome::Success(value) => {
+                                CascadeAttemptOutcome::Success(value)
+                            }
+                            CascadeAttemptOutcome::AuthFailure(signal) => {
+                                CascadeAttemptOutcome::AuthFailure(signal)
+                            }
+                            CascadeAttemptOutcome::Fatal(error) => {
+                                CascadeAttemptOutcome::Fatal(BrokerAttemptError::Caller(error))
+                            }
+                        },
+                        Err(error) => {
+                            CascadeAttemptOutcome::Fatal(BrokerAttemptError::Registration(error))
+                        }
                     }
                 }
             })
@@ -500,7 +527,16 @@ impl AccountPoolManager {
                 revoke_brokered_handle(broker, &handle);
             }
         }
-        result
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(
+                CascadeError::Auth(error)
+                | CascadeError::Fatal(BrokerAttemptError::Registration(error)),
+            ) => Err(CascadeError::Auth(error)),
+            Err(CascadeError::Fatal(BrokerAttemptError::Caller(error))) => {
+                Err(CascadeError::Fatal(error))
+            }
+        }
     }
 
     fn record_failure_cooldown(&self, update: &FailureCooldownUpdate<'_>) {
@@ -522,9 +558,14 @@ impl AccountPoolManager {
             reason = "best-effort health adjustment during cascade recovery"
         )]
         let _ = self.adjust_health_score(update.credential_id, -update.health_penalty);
+        if update.pool_filtered {
+            return;
+        }
         if let Some(sid) = update.session_id {
             if let Ok(Some(pin)) = get_session_affinity(&self.store, update.provider, sid) {
-                if pin.credential_id == update.credential_id {
+                let preserve_explicit_for_model_scope =
+                    pin.explicit_pin && matches!(update.scope, BlockScope::Model(_));
+                if pin.credential_id == update.credential_id && !preserve_explicit_for_model_scope {
                     #[expect(
                         clippy::let_underscore_must_use,
                         reason = "clearing affinity on failed account before sibling rotation"
@@ -533,10 +574,5 @@ impl AccountPoolManager {
                 }
             }
         }
-    }
-
-    fn earliest_recovery_ms(&self, provider: &ProviderId) -> Result<Option<u64>, AuthError> {
-        let blocks = self.active_blocks(provider)?;
-        Ok(blocks.iter().map(|block| block.blocked_until_unix_ms).min())
     }
 }
