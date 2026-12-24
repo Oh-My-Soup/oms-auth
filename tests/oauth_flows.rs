@@ -56,10 +56,15 @@ impl MasterKeyStore for InMemoryMasterKeyStore {
     }
 }
 
+struct TransportGate {
+    entered_tx: oneshot::Sender<()>,
+    release_rx: oneshot::Receiver<()>,
+}
+
 struct MockOAuthTransport {
     responses: Mutex<VecDeque<OAuthHttpResponse>>,
     captured: Mutex<Vec<OAuthHttpRequest>>,
-    delay: Duration,
+    gate: Mutex<Option<TransportGate>>,
     calls: AtomicUsize,
 }
 
@@ -68,13 +73,20 @@ impl MockOAuthTransport {
         Self {
             responses: Mutex::new(VecDeque::from(responses)),
             captured: Mutex::new(Vec::new()),
-            delay: Duration::ZERO,
+            gate: Mutex::new(None),
             calls: AtomicUsize::new(0),
         }
     }
 
-    fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = delay;
+    fn with_gate(
+        mut self,
+        entered_tx: oneshot::Sender<()>,
+        release_rx: oneshot::Receiver<()>,
+    ) -> Self {
+        self.gate = Mutex::new(Some(TransportGate {
+            entered_tx,
+            release_rx,
+        }));
         self
     }
 
@@ -92,8 +104,10 @@ impl OAuthHttpTransport for MockOAuthTransport {
     async fn send(&self, request: OAuthHttpRequest) -> Result<OAuthHttpResponse, AuthError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.captured.lock().unwrap().push(request);
-        if !self.delay.is_zero() {
-            tokio::time::sleep(self.delay).await;
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered_tx.send(()).unwrap();
+            gate.release_rx.await.unwrap();
         }
         self.responses
             .lock()
@@ -535,8 +549,10 @@ async fn fails_closed_when_device_code_expires_or_hits_poll_limit_or_is_denied()
     assert!(matches!(exp_err, Err(AuthError::DeviceCodeExpired { .. })));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn coalesces_concurrent_refresh_requests_through_single_flight_lock_and_persists_tokens() {
+    const CONCURRENT_CALLERS: usize = 12;
+
     let clock = Arc::new(FixedClock::new(1_700_000_000_000));
     let store = memory_store(Arc::clone(&clock));
 
@@ -555,7 +571,11 @@ async fn coalesces_concurrent_refresh_requests_through_single_flight_lock_and_pe
         )
         .unwrap();
 
-    // Only ONE response queued in mock transport, with a brief delay so all 12 tasks overlap.
+    // Only ONE response queued in mock transport, gated on an explicit channel release so all
+    // 12 concurrent callers deterministically reach the single-flight lock before the leader
+    // completes and persists the refreshed token (CS-52).
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
     let transport = Arc::new(
         MockOAuthTransport::new(vec![json_response(
             200,
@@ -565,21 +585,40 @@ async fn coalesces_concurrent_refresh_requests_through_single_flight_lock_and_pe
                 "expires_in": 3600
             }"#,
         )])
-        .with_delay(Duration::from_millis(40)),
+        .with_gate(entered_tx, release_rx),
     );
     let engine = Arc::new(OAuthEngine::new(
         Arc::clone(&store),
         Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
     ));
 
-    let mut handles = Vec::new();
-    for _ in 0..12 {
+    let entered_tasks = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::with_capacity(CONCURRENT_CALLERS);
+    for _ in 0..CONCURRENT_CALLERS {
         let engine_clone = Arc::clone(&engine);
+        let entered_clone = Arc::clone(&entered_tasks);
         let cred_id = meta.id;
         handles.push(tokio::spawn(async move {
+            entered_clone.fetch_add(1, Ordering::SeqCst);
             engine_clone.ensure_fresh_token(cred_id).await
         }));
     }
+
+    // On the `current_thread` runtime, each task executes synchronously from entry through
+    // `store.load_secret()` and `in_flight.lock()` until its first `.await` (the gated transport
+    // send for the leader, or `watch::Receiver::wait_for` for every coalesced follower). Waiting
+    // for the leader to enter transport and for all 12 tasks to start guarantees all 11 followers
+    // are subscribed to the single-flight slot before the HTTP response is released.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        entered_rx.await.unwrap();
+        while entered_tasks.load(Ordering::SeqCst) < CONCURRENT_CALLERS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all 12 refresh tasks should reach single-flight coalescing before deadline");
+
+    release_tx.send(()).unwrap();
 
     let mut leader_count = 0_usize;
     let mut coalesced_count = 0_usize;
