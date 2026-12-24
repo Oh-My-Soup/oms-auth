@@ -395,6 +395,17 @@ pub struct BrokerRegistrationSpec {
     pub credential_header: String,
     /// Optional prefix prepended by the broker (e.g. `Some("Bearer ")`).
     pub credential_prefix: Option<String>,
+    /// Optional HTTP header name override used specifically for [`CredentialSecret::OAuth`]
+    /// credentials (defaults to `None`, falling back to `credential_header`).
+    pub oauth_credential_header: Option<String>,
+    /// Optional value prefix override used specifically for [`CredentialSecret::OAuth`]
+    /// credentials (defaults to `None`).
+    ///
+    /// When `oauth_credential_header` is set (for example via [`Self::with_oauth_header`]), this
+    /// prefix applies directly to OAuth credentials (`None` sends no prefix). When
+    /// `oauth_credential_header` is `None`, `Some(prefix)` overrides `credential_prefix` and
+    /// `None` falls back to `credential_prefix`.
+    pub oauth_credential_prefix: Option<String>,
     /// Optional opaque namespace prefix for generated [`SecretHandleId`]s.
     pub handle_namespace: Option<String>,
 }
@@ -411,6 +422,8 @@ impl BrokerRegistrationSpec {
             max_redirect_policy: RedirectPolicy::DenyAll,
             credential_header: DEFAULT_CREDENTIAL_HEADER.to_owned(),
             credential_prefix: Some("Bearer ".to_owned()),
+            oauth_credential_header: None,
+            oauth_credential_prefix: None,
             handle_namespace: None,
         }
     }
@@ -444,10 +457,38 @@ impl BrokerRegistrationSpec {
         self
     }
 
+    /// Override the HTTP credential header name and optional value prefix used specifically for
+    /// [`CredentialSecret::OAuth`] credentials.
+    ///
+    /// Non-OAuth credentials (such as [`CredentialSecret::ApiKey`]) continue to use
+    /// `credential_header` and `credential_prefix`.
+    pub fn with_oauth_header(
+        mut self,
+        header: impl Into<String>,
+        prefix: Option<impl Into<String>>,
+    ) -> Self {
+        self.oauth_credential_header = Some(header.into());
+        self.oauth_credential_prefix = prefix.map(Into::into);
+        self
+    }
+
     /// Override the namespace prefix used when constructing opaque [`SecretHandleId`]s.
     pub fn with_handle_namespace(mut self, namespace: impl Into<String>) -> Self {
         self.handle_namespace = Some(namespace.into());
         self
+    }
+
+    /// Resolve the effective `(header_name, prefix)` for a [`CredentialSecret::OAuth`] credential.
+    pub(crate) fn effective_oauth_header(&self) -> (&str, Option<&str>) {
+        match self.oauth_credential_header.as_deref() {
+            Some(header) => (header, self.oauth_credential_prefix.as_deref()),
+            None => (
+                self.credential_header.as_str(),
+                self.oauth_credential_prefix
+                    .as_deref()
+                    .or(self.credential_prefix.as_deref()),
+            ),
+        }
     }
 }
 
