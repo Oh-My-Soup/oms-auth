@@ -6,9 +6,9 @@
 //! [`oms_security_runtime::ScopedHttpCredentialBroker`] receiving only opaque
 //! [`oms_contracts::SecretHandleId`] handles.
 
-pub(crate) mod broker;
-pub(crate) mod bundle;
-pub(crate) mod rows;
+mod broker;
+mod bundle;
+mod rows;
 pub(crate) mod schema;
 
 use std::{
@@ -25,14 +25,14 @@ use oms_sdk::{Clock, SystemClock};
 use oms_security_runtime::ScopedHttpCredentialBroker;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 
-pub(crate) use self::rows::{PlaintextPayload, i64_to_credential_id, i64_to_u64, u64_to_i64};
+pub(crate) use self::rows::{i64_to_credential_id, i64_to_u64, u64_to_i64};
 use self::{
     broker::register_credential_secret_in_broker,
     bundle::{BundleInnerEntry, open_bundle_entries, seal_bundle_entries},
     rows::{
-        ExtractedMetaFields, existing_id_for_identity_locked, fetch_meta_by_id_locked,
-        list_meta_locked, load_secret_locked, seal_secret_for_row, unseal_all_rows_locked,
-        upsert_row_locked,
+        ExtractedMetaFields, PlaintextPayload, existing_id_for_identity_locked,
+        fetch_meta_by_id_locked, list_meta_locked, load_secret_locked, seal_secret_for_row,
+        unseal_all_rows_locked, upsert_row_locked,
     },
     schema::{db_error, harden_sqlite_db_files, initialize_connection, prepare_private_db_path},
 };

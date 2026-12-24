@@ -556,7 +556,7 @@ impl OAuthEngine {
     }
 }
 
-pub(crate) fn parse_token_response_body(
+fn parse_token_response_body(
     provider: &ProviderId,
     fallback_scopes: &[String],
     body: &[u8],

@@ -62,27 +62,27 @@ pub struct ImportReport {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct BundleInnerPayload {
-    pub(crate) entries: Vec<BundleInnerEntry>,
+struct BundleInnerPayload {
+    entries: Vec<BundleInnerEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct BundleInnerEntry {
-    pub(crate) provider: ProviderId,
-    pub(crate) kind: CredentialKind,
-    pub(crate) identity_key: AccountIdentityKey,
-    pub(crate) disabled_reason: Option<String>,
-    pub(crate) secret: PlaintextPayload,
+pub(super) struct BundleInnerEntry {
+    pub(super) provider: ProviderId,
+    pub(super) kind: CredentialKind,
+    pub(super) identity_key: AccountIdentityKey,
+    pub(super) disabled_reason: Option<String>,
+    pub(super) secret: PlaintextPayload,
 }
 
-pub(crate) struct DecodedBundleEntry {
-    pub(crate) provider: ProviderId,
-    pub(crate) identity_key: AccountIdentityKey,
-    pub(crate) disabled_reason: Option<String>,
-    pub(crate) secret: CredentialSecret,
+pub(super) struct DecodedBundleEntry {
+    pub(super) provider: ProviderId,
+    pub(super) identity_key: AccountIdentityKey,
+    pub(super) disabled_reason: Option<String>,
+    pub(super) secret: CredentialSecret,
 }
 
-pub(crate) fn seal_bundle_entries(
+pub(super) fn seal_bundle_entries(
     entries: Vec<BundleInnerEntry>,
     bundle_key: &oms_platform_user::vault::MasterKeyBytes,
     exported_at_unix_ms: u64,
@@ -111,7 +111,7 @@ pub(crate) fn seal_bundle_entries(
     })
 }
 
-pub(crate) fn open_bundle_entries(
+pub(super) fn open_bundle_entries(
     bundle: &EncryptedCredentialBundle,
     bundle_key: &oms_platform_user::vault::MasterKeyBytes,
 ) -> Result<Vec<DecodedBundleEntry>, AuthError> {

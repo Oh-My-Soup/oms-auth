@@ -22,7 +22,7 @@ static BROKER_HANDLE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Register `secret` directly into `broker` with strict origin, path, method, redirect, scope, and
 /// expiry bounds, returning ONLY opaque [`SecretHandleId`]s in [`BrokeredCredentialHandle`].
-pub(crate) fn register_credential_secret_in_broker(
+pub(super) fn register_credential_secret_in_broker(
     meta: &StoredCredentialMeta,
     secret: &CredentialSecret,
     broker: &ScopedHttpCredentialBroker,

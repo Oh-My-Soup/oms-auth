@@ -18,7 +18,7 @@ use crate::{
 };
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct OAuthPlaintextPayload {
+pub(super) struct OAuthPlaintextPayload {
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
@@ -48,7 +48,7 @@ pub(crate) struct OAuthPlaintextPayload {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum PlaintextPayload {
+pub(super) enum PlaintextPayload {
     ApiKey {
         api_key: String,
         #[serde(default)]
@@ -69,7 +69,7 @@ pub(crate) enum PlaintextPayload {
 }
 
 impl PlaintextPayload {
-    pub(crate) fn from_secret(secret: &CredentialSecret) -> Self {
+    fn from_secret(secret: &CredentialSecret) -> Self {
         match secret {
             CredentialSecret::ApiKey(api_key) => Self::ApiKey {
                 api_key: api_key.api_key.expose_secret().to_owned(),
@@ -115,7 +115,7 @@ impl PlaintextPayload {
         }
     }
 
-    pub(crate) fn into_secret(mut self) -> Result<CredentialSecret, AuthError> {
+    pub(super) fn into_secret(mut self) -> Result<CredentialSecret, AuthError> {
         match &mut self {
             Self::ApiKey {
                 api_key,
@@ -216,19 +216,19 @@ impl Drop for PlaintextPayload {
     }
 }
 
-pub(crate) struct ExtractedMetaFields {
-    pub(crate) account_id: Option<String>,
-    pub(crate) email: Option<String>,
-    pub(crate) label: Option<String>,
-    pub(crate) org_id: Option<String>,
-    pub(crate) org_name: Option<String>,
-    pub(crate) scopes_json: String,
-    pub(crate) custom_header_names_json: String,
-    pub(crate) expires_at_i64: Option<i64>,
+pub(super) struct ExtractedMetaFields {
+    pub(super) account_id: Option<String>,
+    pub(super) email: Option<String>,
+    pub(super) label: Option<String>,
+    pub(super) org_id: Option<String>,
+    pub(super) org_name: Option<String>,
+    pub(super) scopes_json: String,
+    pub(super) custom_header_names_json: String,
+    pub(super) expires_at_i64: Option<i64>,
 }
 
 impl ExtractedMetaFields {
-    pub(crate) fn from_secret(secret: &CredentialSecret) -> Result<Self, AuthError> {
+    pub(super) fn from_secret(secret: &CredentialSecret) -> Result<Self, AuthError> {
         let header_names = secret.custom_header_names();
         let custom_header_names_json = serde_json::to_string(&header_names).map_err(|error| {
             AuthError::InvalidCredential(format!("failed to encode custom header names: {error}"))
@@ -273,15 +273,15 @@ impl ExtractedMetaFields {
     }
 }
 
-pub(crate) struct UnsealedRawRow {
-    pub(crate) id: i64,
-    pub(crate) row_uuid: String,
-    pub(crate) provider: String,
-    pub(crate) credential_kind: String,
-    pub(crate) plaintext: ZeroizingBytes,
+pub(super) struct UnsealedRawRow {
+    pub(super) id: i64,
+    pub(super) row_uuid: String,
+    pub(super) provider: String,
+    pub(super) credential_kind: String,
+    pub(super) plaintext: ZeroizingBytes,
 }
 
-pub(crate) fn seal_secret_for_row(
+pub(super) fn seal_secret_for_row(
     cipher: &CredentialCipher,
     row_uuid: &str,
     provider: &str,
@@ -299,7 +299,7 @@ pub(crate) fn seal_secret_for_row(
     sealed
 }
 
-pub(crate) fn upsert_row_locked(
+pub(super) fn upsert_row_locked(
     connection: &Connection,
     cipher: &CredentialCipher,
     provider: &ProviderId,
@@ -400,7 +400,7 @@ pub(crate) fn upsert_row_locked(
     })
 }
 
-pub(crate) fn existing_id_for_identity_locked(
+pub(super) fn existing_id_for_identity_locked(
     connection: &Connection,
     provider: &ProviderId,
     identity_key: &AccountIdentityKey,
@@ -419,7 +419,7 @@ pub(crate) fn existing_id_for_identity_locked(
     }
 }
 
-pub(crate) fn fetch_meta_by_id_locked(
+pub(super) fn fetch_meta_by_id_locked(
     connection: &Connection,
     credential_id: CredentialId,
 ) -> Result<Option<StoredCredentialMeta>, AuthError> {
@@ -439,7 +439,7 @@ pub(crate) fn fetch_meta_by_id_locked(
     row.transpose()
 }
 
-pub(crate) fn list_meta_locked(
+pub(super) fn list_meta_locked(
     connection: &Connection,
     provider: Option<&ProviderId>,
     include_disabled: bool,
@@ -505,7 +505,7 @@ pub(crate) fn list_meta_locked(
     Ok(results)
 }
 
-pub(crate) fn load_secret_locked(
+pub(super) fn load_secret_locked(
     connection: &Connection,
     cipher: &CredentialCipher,
     credential_id: CredentialId,
@@ -555,7 +555,7 @@ pub(crate) fn load_secret_locked(
     Ok((meta, secret))
 }
 
-pub(crate) fn unseal_all_rows_locked(
+pub(super) fn unseal_all_rows_locked(
     connection: &Connection,
     cipher: &CredentialCipher,
 ) -> Result<Vec<UnsealedRawRow>, AuthError> {

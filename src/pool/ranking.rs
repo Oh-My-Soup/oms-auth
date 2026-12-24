@@ -303,7 +303,7 @@ fn compare_ranked_candidates(
 
 /// Normalize a floating-point metric into `[min, max]`, canonicalizing `-0.0` to `+0.0` and mapping
 /// non-finite values (`NaN`, `±inf`) deterministically to `fallback`.
-pub(crate) fn normalize_metric(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
+pub(super) fn normalize_metric(value: f64, min: f64, max: f64, fallback: f64) -> f64 {
     if !value.is_finite() {
         return fallback;
     }
@@ -401,7 +401,7 @@ pub struct DryBalanceReport {
 
 /// Compute proportional headroom weights (`0.0..=100.0`) across eligible unblocked candidates for
 /// `dry_balance` preview reporting.
-pub(crate) fn compute_headroom_weights(ranked: &[RankedAccountCandidate]) -> Vec<f64> {
+pub(super) fn compute_headroom_weights(ranked: &[RankedAccountCandidate]) -> Vec<f64> {
     let raw_scores: Vec<f64> = ranked
         .iter()
         .map(|candidate| {

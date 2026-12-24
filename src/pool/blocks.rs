@@ -98,7 +98,7 @@ pub struct CredentialBlockRecord {
 }
 
 /// Persist (or extend, longest-wins) a cooldown block in SQLite (`credential_blocks`).
-pub(crate) fn record_cooldown_block(
+pub(super) fn record_cooldown_block(
     store: &CredentialStore,
     credential_id: CredentialId,
     provider: &ProviderId,
@@ -194,7 +194,7 @@ pub(crate) fn record_cooldown_block(
 
 /// Read all currently active (`blocked_until_unix_ms > now_unix_ms`) cooldown blocks for
 /// `provider` directly from SQLite.
-pub(crate) fn list_active_blocks(
+pub(super) fn list_active_blocks(
     store: &CredentialStore,
     provider: &ProviderId,
     now_unix_ms: u64,
@@ -244,7 +244,7 @@ pub(crate) fn list_active_blocks(
 
 /// Compute the maximum active block expiry per [`CredentialId`] for a given request's optional
 /// `model_id` (combining `Global`, `RateLimit`, `Auth`, `AccountPolicy`, and matching `Model`).
-pub(crate) fn effective_block_deadlines(
+pub(super) fn effective_block_deadlines(
     blocks: &[CredentialBlockRecord],
     model_id: Option<&str>,
 ) -> BTreeMap<CredentialId, u64> {
@@ -270,7 +270,7 @@ pub(crate) fn effective_block_deadlines(
 }
 
 /// Clear a specific cooldown scope (or all scopes when `scope` is `None`) for `credential_id`.
-pub(crate) fn clear_blocks(
+pub(super) fn clear_blocks(
     store: &CredentialStore,
     credential_id: CredentialId,
     scope: Option<&BlockScope>,
@@ -295,7 +295,7 @@ pub(crate) fn clear_blocks(
 }
 
 /// Remove expired cooldown rows from SQLite (`blocked_until_unix_ms <= now_unix_ms`).
-pub(crate) fn prune_expired_blocks(
+pub(super) fn prune_expired_blocks(
     store: &CredentialStore,
     now_unix_ms: u64,
 ) -> Result<usize, AuthError> {

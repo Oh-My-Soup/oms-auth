@@ -15,7 +15,7 @@ use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use crate::error::AuthError;
 
 /// Current SQLite schema version for `oms-auth` (`agent.db`).
-pub(crate) const AUTH_SCHEMA_VERSION: u32 = 1;
+const AUTH_SCHEMA_VERSION: u32 = 1;
 
 /// SQLite busy timeout in milliseconds for cross-process contention.
 const SQLITE_BUSY_TIMEOUT_MS: u32 = 5_000;
@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS account_usage_snapshots (
 
 /// Ensure the parent directory and database file exist with owner-only private permissions and
 /// reject symlink targets fail-closed (`RFC-0002 §3.3.4`, `CS-21`).
-pub(crate) fn prepare_private_db_path(path: &Path) -> Result<(), AuthError> {
+pub(super) fn prepare_private_db_path(path: &Path) -> Result<(), AuthError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             private::create_dir_all(parent).map_err(|source| AuthError::Io {
@@ -173,7 +173,7 @@ pub(crate) fn prepare_private_db_path(path: &Path) -> Result<(), AuthError> {
 
 /// Restrict the SQLite database file and any active `-wal` / `-shm` sidecar files to owner-only
 /// permissions without following symlinks or opening file descriptors (`CS-21`).
-pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), AuthError> {
+pub(super) fn harden_sqlite_db_files(path: &Path) -> Result<(), AuthError> {
     private::restrict_existing(path).map_err(|source| AuthError::Io {
         context: "restrict credential database permissions",
         source,
@@ -207,7 +207,7 @@ pub(crate) fn harden_sqlite_db_files(path: &Path) -> Result<(), AuthError> {
 }
 
 /// Apply durability, concurrency, and security pragmas and initialize schema tables.
-pub(crate) fn initialize_connection(
+pub(super) fn initialize_connection(
     connection: &mut Connection,
     is_file_backed: bool,
     key_fingerprint: &str,

@@ -45,7 +45,7 @@ struct ExistingAffinityRow {
 /// Warm affinity (`explicit_pin == false`) never demotes or overwrites an active explicit
 /// `/session pin`: if a different credential is passed with `explicit_pin == false`, the existing
 /// explicit pin is preserved untouched and returned.
-pub(crate) fn upsert_session_affinity(
+pub(super) fn upsert_session_affinity(
     store: &CredentialStore,
     provider: &ProviderId,
     session_id: SessionId,
@@ -160,7 +160,7 @@ pub(crate) fn upsert_session_affinity(
 
 /// Look up the persisted session affinity for `(provider, session_id)` if the referenced
 /// credential is still present and not disabled.
-pub(crate) fn get_session_affinity(
+pub(super) fn get_session_affinity(
     store: &CredentialStore,
     provider: &ProviderId,
     session_id: SessionId,
@@ -212,7 +212,7 @@ pub(crate) fn get_session_affinity(
 }
 
 /// Remove any persisted session affinity for `(provider, session_id)` (`/session unpin`).
-pub(crate) fn delete_session_affinity(
+pub(super) fn delete_session_affinity(
     store: &CredentialStore,
     provider: &ProviderId,
     session_id: SessionId,

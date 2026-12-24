@@ -576,7 +576,7 @@ impl AccountPoolManager {
     /// Compute the earliest recovery timestamp across all eligible blocked accounts matching
     /// `options` (honoring `pool_filter`, `model_id`, disabled policies, and per-account max across
     /// applicable block scopes).
-    pub(crate) fn earliest_recovery_ms_for_options(
+    fn earliest_recovery_ms_for_options(
         &self,
         provider: &ProviderId,
         options: &SelectionOptions,

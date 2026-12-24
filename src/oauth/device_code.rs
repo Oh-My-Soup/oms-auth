@@ -353,7 +353,7 @@ pub async fn poll_device_token(
     }
 }
 
-pub(crate) fn build_post_request(
+pub(super) fn build_post_request(
     url: &str,
     encoding: TokenRequestEncoding,
     fields: &[(String, String)],
