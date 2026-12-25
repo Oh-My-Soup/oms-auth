@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use oms_sdk::Clock;
 use serde_json::Value;
+use url::Url;
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
     oauth::{
         OAuthHttpRequest, OAuthHttpTransport,
         descriptors::{OAuthProviderDescriptor, TokenRequestEncoding},
-        parse_token_response_body,
+        parse_token_response_body, sanitize_remote_text,
     },
     secret::{OAuthTokenSecret, SecretString, ZeroizingBytes},
 };
@@ -192,17 +193,23 @@ pub async fn start_device_authorization(
             status: Some(response.status),
             message: "device authorization response missing `device_code`".to_owned(),
         })?;
-    let user_code = non_empty_str(&payload, "user_code").ok_or_else(|| AuthError::OAuthHttp {
-        status: Some(response.status),
-        message: "device authorization response missing `user_code`".to_owned(),
-    })?;
+    let user_code = non_empty_str(&payload, "user_code")
+        .map(|raw| sanitize_remote_text(&raw))
+        .filter(|code| !code.trim().is_empty())
+        .ok_or_else(|| AuthError::OAuthHttp {
+            status: Some(response.status),
+            message: "device authorization response missing `user_code`".to_owned(),
+        })?;
     let verification_uri = non_empty_str(&payload, "verification_uri")
         .or_else(|| non_empty_str(&payload, "verification_url"))
         .ok_or_else(|| AuthError::OAuthHttp {
             status: Some(response.status),
             message: "device authorization response missing `verification_uri`".to_owned(),
-        })?;
-    let verification_uri_complete = non_empty_str(&payload, "verification_uri_complete");
+        })
+        .and_then(|raw| parse_verification_uri(&raw))?;
+    let verification_uri_complete = non_empty_str(&payload, "verification_uri_complete")
+        .map(|raw| parse_verification_uri(&raw))
+        .transpose()?;
 
     let raw_expires = payload
         .get("expires_in")
@@ -314,7 +321,7 @@ pub async fn poll_device_token(
                 let description = parsed
                     .get("error_description")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(sanitize_remote_text);
                 return Err(AuthError::OAuthProviderDenied {
                     error: "access_denied".to_owned(),
                     description,
@@ -324,9 +331,9 @@ pub async fn poll_device_token(
                 let description = parsed
                     .get("error_description")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(sanitize_remote_text);
                 return Err(AuthError::OAuthProviderDenied {
-                    error: other.to_owned(),
+                    error: sanitize_remote_text(other),
                     description,
                 });
             }
@@ -391,6 +398,21 @@ pub(super) fn build_post_request(
         headers,
         body,
     })
+}
+
+/// Accept only an `https` URL without credentials, because the user is asked to open it. The result
+/// is the parsed form, in which control characters are escaped.
+fn parse_verification_uri(raw: &str) -> Result<String, AuthError> {
+    Url::parse(raw)
+        .ok()
+        .filter(|url| {
+            url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+        })
+        .map(String::from)
+        .ok_or_else(|| AuthError::OAuthHttp {
+            status: None,
+            message: "device authorization response has an unsafe verification URL".to_owned(),
+        })
 }
 
 fn non_empty_str(value: &Value, field: &str) -> Option<String> {

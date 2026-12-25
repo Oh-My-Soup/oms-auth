@@ -8,7 +8,11 @@
 //!   serialization; persistence goes exclusively through authenticated AES-256-GCM sealing in
 //!   `crate::crypto`.
 
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
@@ -493,12 +497,11 @@ impl CustomHeadersSecret {
                 "custom headers credential must contain at least one header".to_owned(),
             ));
         }
+        validate_custom_headers(&headers)?;
         let mut normalized = BTreeMap::new();
         for (name, value) in headers {
-            let key = validate_header_name(&name)?;
-            normalized.insert(key, value);
+            normalized.insert(validate_header_name(&name)?, value);
         }
-        validate_custom_headers(&normalized)?;
         Ok(Self {
             headers: normalized,
             label: None,
@@ -700,8 +703,14 @@ fn validate_custom_headers(headers: &BTreeMap<String, SecretString>) -> Result<(
             headers.len()
         )));
     }
+    let mut seen = BTreeSet::new();
     for (name, value) in headers {
-        validate_header_name(name)?;
+        // Header names ignore case, so one of two spellings would silently win.
+        if !seen.insert(validate_header_name(name)?) {
+            return Err(AuthError::InvalidCredential(format!(
+                "custom header `{name}` is given more than once"
+            )));
+        }
         if value
             .expose_secret()
             .bytes()
@@ -799,5 +808,18 @@ mod tests {
             .with_custom_header("X-Custom", crlf_secret)
             .unwrap();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn custom_headers_that_differ_only_in_case_are_rejected() {
+        let headers = BTreeMap::from([
+            ("X-Tenant".to_owned(), SecretString::new("one").unwrap()),
+            ("x-tenant".to_owned(), SecretString::new("two").unwrap()),
+        ]);
+        assert!(CustomHeadersSecret::new(headers.clone()).is_err());
+
+        let mut api_key = ApiKeySecret::new(SecretString::new("sk-valid").unwrap());
+        api_key.custom_headers = headers;
+        assert!(api_key.validate().is_err());
     }
 }

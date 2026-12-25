@@ -10,6 +10,7 @@ use oms_security_runtime::ScopedHttpCredentialBroker;
 
 use crate::{
     error::AuthError,
+    oauth::RefreshOutcome,
     pool::{
         AccountPoolManager, SelectionOptions,
         affinity::{delete_session_affinity, get_session_affinity, upsert_session_affinity},
@@ -18,7 +19,7 @@ use crate::{
             DEFAULT_RATE_LIMIT_COOLDOWN_MS, compute_rate_limit_cooldown_ms, record_cooldown_block,
         },
     },
-    secret::CredentialKind,
+    secret::{CredentialKind, CredentialSecret, SecretString},
     store::revoke_brokered_handle,
     types::{
         BrokerRegistrationSpec, BrokeredCredentialHandle, CredentialId, ProviderId,
@@ -297,6 +298,7 @@ impl AccountPoolManager {
             }
             attempts = attempts.saturating_add(1);
 
+            let used_token = self.stored_access_token(&current_meta);
             match attempt_fn(current_meta.clone(), attempts).await {
                 CascadeAttemptOutcome::Success(value) => {
                     if options.record_affinity && options.pool_filter.is_none() {
@@ -338,25 +340,28 @@ impl AccountPoolManager {
                     last_status = Some(signal.status);
                     match signal.classification() {
                         CascadeFailureAction::RefreshSameThenRotate => {
-                            let can_refresh_same = current_meta.kind == CredentialKind::OAuth
+                            let can_refresh_same = self.oauth.is_some()
+                                && current_meta.kind == CredentialKind::OAuth
                                 && !refreshed_set.contains(&current_meta.id)
                                 && attempts < max_attempts;
 
                             if can_refresh_same {
-                                if let Some(oauth_engine) = &self.oauth {
-                                    refreshed_set.insert(current_meta.id);
-                                    if let Ok(outcome) = oauth_engine
-                                        .force_refresh_token(current_meta.id, None)
-                                        .await
-                                    {
-                                        current_meta = outcome.meta;
+                                if let Some(outcome) = self
+                                    .replace_rejected_token(current_meta.id, used_token.as_ref())
+                                    .await
+                                {
+                                    current_meta = outcome.meta;
+                                    // A token that another caller has stored does not use up the
+                                    // one refresh of this account.
+                                    if outcome.refreshed {
+                                        refreshed_set.insert(current_meta.id);
                                         refreshed_credentials.push(current_meta.id);
                                         events.push(CascadeStepEvent::ForceRefreshedSameAccount {
                                             credential_id: current_meta.id,
                                             account: current_meta.account_affinity.clone(),
                                         });
-                                        continue;
                                     }
+                                    continue;
                                 }
                             }
 
@@ -463,6 +468,31 @@ impl AccountPoolManager {
                 }
             }
         }
+    }
+
+    /// Access token that the next attempt with `meta` will use.
+    fn stored_access_token(&self, meta: &StoredCredentialMeta) -> Option<SecretString> {
+        if self.oauth.is_none() || meta.kind != CredentialKind::OAuth {
+            return None;
+        }
+
+        match &self.store.load_secret(meta.id).ok()?.1 {
+            CredentialSecret::OAuth(oauth) => Some(oauth.access_token.clone()),
+            _ => None,
+        }
+    }
+
+    /// Get a new token after the server has rejected `rejected`. `None` when that is not possible.
+    async fn replace_rejected_token(
+        &self,
+        credential_id: CredentialId,
+        rejected: Option<&SecretString>,
+    ) -> Option<RefreshOutcome> {
+        self.oauth
+            .as_ref()?
+            .force_refresh_token(credential_id, rejected)
+            .await
+            .ok()
     }
 
     /// Execute an async brokered operation through the 401/403/429 cascade, registering each

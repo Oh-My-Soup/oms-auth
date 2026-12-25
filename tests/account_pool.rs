@@ -15,9 +15,9 @@ use oms_auth::{
     AccountPoolFilter, AccountPoolManager, AccountRoutingPolicy, AccountUsageMetrics,
     AgentAccountPools, ApiKeySecret, AuthCascadeConfig, AuthError, AuthFailureSignal, BlockScope,
     BrokerRegistrationSpec, CascadeAttemptOutcome, CascadeError, CascadeStepEvent,
-    CredentialSecret, CredentialStore, DryBalanceOptions, DryBalanceSelectionReason, OAuthEngine,
-    OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport, OAuthTokenSecret, ProviderId,
-    SecretString, SelectionOptions, VaultKeyLocator, ZeroizingBytes,
+    CredentialSecret, CredentialStore, DryBalanceOptions, DryBalanceSelectionReason,
+    HARD_MAX_COOLDOWN_MS, OAuthEngine, OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport,
+    OAuthTokenSecret, ProviderId, SecretString, SelectionOptions, VaultKeyLocator, ZeroizingBytes,
     compute_rate_limit_cooldown_ms,
 };
 use oms_contracts::SessionId;
@@ -561,6 +561,47 @@ async fn rotates_to_sibling_when_401_persists_after_same_account_force_refresh()
 }
 
 #[tokio::test]
+async fn cascade_uses_a_token_that_another_caller_has_stored_during_the_attempt() {
+    let dir = TempDir::new().unwrap();
+    let store = open_file_store(&dir, Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = ProviderId::openai_codex();
+    let account = add_oauth_account(&store, &provider, "a@ex.com", "org-1", "old", "ref-1");
+    let transport = Arc::new(QueuedOAuthTransport::new(Vec::new()));
+    let oauth = Arc::new(OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    ));
+    let pool = AccountPoolManager::with_oauth(Arc::clone(&store), oauth);
+
+    let result = pool
+        .execute_with_cascade(
+            &provider,
+            &SelectionOptions::default(),
+            &AuthCascadeConfig::default(),
+            |_meta, attempt| {
+                if attempt == 1 {
+                    add_oauth_account(&store, &provider, "a@ex.com", "org-1", "new", "ref-2");
+                }
+                async move {
+                    if attempt == 1 {
+                        return CascadeAttemptOutcome::AuthFailure(
+                            AuthFailureSignal::unauthorized_401(),
+                        );
+                    }
+                    CascadeAttemptOutcome::<_, ()>::Success("ok")
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.final_meta.id, account.id);
+    assert_eq!(result.attempts, 2);
+    assert_eq!(result.refreshed_credentials.len(), 0);
+    assert_eq!(transport.call_count(), 0);
+}
+
+#[tokio::test]
 async fn brokered_cascade_rotates_handles_and_revokes_stale_sibling_handle() {
     let dir = TempDir::new().unwrap();
     let clock = Arc::new(FixedClock::new(1_700_000_000_000));
@@ -1070,6 +1111,46 @@ fn preserves_winning_block_metadata_and_parses_long_retry_after_strictly() {
     assert_eq!(
         compute_rate_limit_cooldown_ms(&five_min_ms_headers, 1_700_000_000_000, 60_000),
         (300_000, true)
+    );
+
+    // When both headers are present, the longer valid server-requested delay wins (CS-85).
+    let dual_headers = BTreeMap::from([
+        ("retry-after-ms".to_owned(), "500".to_owned()),
+        ("Retry-After".to_owned(), "30".to_owned()),
+    ]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&dual_headers, 1_700_000_000_000, 60_000),
+        (30_000, true)
+    );
+
+    // Zero server delay still falls back to default_ms with provider_timed = false.
+    let zero_headers = BTreeMap::from([("Retry-After".to_owned(), "0".to_owned())]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&zero_headers, 1_700_000_000_000, 60_000),
+        (60_000, false)
+    );
+
+    // Delays exceeding 7 days (seconds, IMF-fixdate, and u64-overflowing retry-after-ms) clamp to HARD_MAX_COOLDOWN_MS.
+    let over_seven_days_secs = BTreeMap::from([("Retry-After".to_owned(), "1000000".to_owned())]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&over_seven_days_secs, 1_445_412_480_000, 60_000),
+        (HARD_MAX_COOLDOWN_MS, true)
+    );
+    let over_seven_days_date = BTreeMap::from([(
+        "Retry-After".to_owned(),
+        "Wed, 04 Nov 2015 07:28:00 GMT".to_owned(),
+    )]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&over_seven_days_date, 1_445_412_480_000, 60_000),
+        (HARD_MAX_COOLDOWN_MS, true)
+    );
+    let overflowing_ms = BTreeMap::from([(
+        "retry-after-ms".to_owned(),
+        "99999999999999999999999999999".to_owned(),
+    )]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&overflowing_ms, 1_700_000_000_000, 60_000),
+        (HARD_MAX_COOLDOWN_MS, true)
     );
 
     // Malformed / injected retry-after-ms and Retry-After values (signs, CRLF, controls) fail closed.
