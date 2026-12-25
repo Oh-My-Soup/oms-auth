@@ -556,6 +556,17 @@ impl OAuthEngine {
     }
 }
 
+/// Longest text from an OAuth server that is kept in an error, in characters (`CS-37`).
+const MAX_REMOTE_TEXT_CHARS: usize = 256;
+
+/// Make text from an OAuth server safe to show. Control characters could drive the terminal.
+fn sanitize_remote_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_REMOTE_TEXT_CHARS)
+        .collect()
+}
+
 fn parse_token_response_body(
     provider: &ProviderId,
     fallback_scopes: &[String],
@@ -658,7 +669,7 @@ fn parse_oauth_http_error(provider: &ProviderId, status: u16, body: &[u8]) -> Au
         let description = parsed
             .get("error_description")
             .and_then(Value::as_str)
-            .map(str::to_owned);
+            .map(sanitize_remote_text);
         if matches!(
             error_code,
             "invalid_grant" | "invalid_client" | "unauthorized_client"
@@ -669,7 +680,7 @@ fn parse_oauth_http_error(provider: &ProviderId, status: u16, body: &[u8]) -> Au
             };
         }
         return AuthError::OAuthProviderDenied {
-            error: error_code.to_owned(),
+            error: sanitize_remote_text(error_code),
             description,
         };
     }

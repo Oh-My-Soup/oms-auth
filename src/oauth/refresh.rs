@@ -19,7 +19,7 @@ use crate::{
         OAuthHttpTransport,
         descriptors::{DEFAULT_REFRESH_WINDOW_MS, OAuthProviderDescriptor},
         device_code::build_post_request,
-        parse_token_response_body,
+        parse_token_response_body, sanitize_remote_text,
     },
     secret::{CredentialSecret, OAuthTokenSecret, SecretString},
     store::CredentialStore,
@@ -289,34 +289,47 @@ impl OAuthRefreshCoordinator {
                     slot,
                     published: false,
                 };
-                match self
-                    .execute_refresh_exchange(credential_id, &descriptor, force_refresh)
-                    .await
-                {
-                    Ok(meta) => {
-                        guard.publish(FlightResult::Success(Box::new(meta.clone())));
-                        Ok(RefreshOutcome {
-                            meta,
-                            refreshed: true,
-                            coalesced: false,
-                        })
-                    }
-                    Err(error) => {
-                        guard.publish(FlightResult::from_error(&error));
-                        Err(error)
-                    }
-                }
+                let store = Arc::clone(&self.store);
+                let transport = Arc::clone(&self.transport);
+                // The server may rotate the refresh token as soon as it gets the request. In a task
+                // of its own, the exchange still stores the new token when this caller is cancelled.
+                // The timeout of the transport bounds how long the task can live.
+                let exchange = tokio::spawn(async move {
+                    let result = Self::execute_refresh_exchange(
+                        &store,
+                        transport.as_ref(),
+                        credential_id,
+                        &descriptor,
+                        force_refresh,
+                    )
+                    .await;
+                    guard.publish(match &result {
+                        Ok(meta) => FlightResult::Success(Box::new(meta.clone())),
+                        Err(error) => FlightResult::from_error(error),
+                    });
+                    result
+                });
+                let meta = exchange.await.map_err(|_| AuthError::OAuthHttp {
+                    status: None,
+                    message: "OAuth refresh task stopped before it had a result".to_owned(),
+                })??;
+                Ok(RefreshOutcome {
+                    meta,
+                    refreshed: true,
+                    coalesced: false,
+                })
             }
         }
     }
 
     async fn execute_refresh_exchange(
-        &self,
+        store: &CredentialStore,
+        transport: &dyn OAuthHttpTransport,
         credential_id: CredentialId,
         descriptor: &OAuthProviderDescriptor,
         force_refresh: bool,
     ) -> Result<StoredCredentialMeta, AuthError> {
-        let (meta, secret) = self.store.load_secret(credential_id)?;
+        let (meta, secret) = store.load_secret(credential_id)?;
         if let Some(reason) = &meta.disabled_reason {
             return Err(AuthError::InvalidCredential(format!(
                 "credential {credential_id} is disabled ({reason}) and cannot be refreshed"
@@ -326,7 +339,7 @@ impl OAuthRefreshCoordinator {
             return Ok(meta);
         };
 
-        let now_ms = self.store.clock().now_unix_ms();
+        let now_ms = store.clock().now_unix_ms();
         let skew_ms = if descriptor.refresh_window_ms > 0 {
             descriptor.refresh_window_ms
         } else {
@@ -360,7 +373,7 @@ impl OAuthRefreshCoordinator {
             descriptor.token_encoding,
             &fields,
         )?;
-        let response = self.transport.send(request).await?;
+        let response = transport.send(request).await?;
         let parsed_body: Value =
             serde_json::from_slice(response.body.as_slice()).unwrap_or(Value::Null);
 
@@ -380,7 +393,7 @@ impl OAuthRefreshCoordinator {
                 let reason = if error_desc.is_empty() {
                     error_code.to_owned()
                 } else {
-                    format!("{error_code}: {error_desc}")
+                    format!("{error_code}: {}", sanitize_remote_text(error_desc))
                 };
                 return Err(AuthError::OAuthGrantRevoked {
                     provider: descriptor.provider.clone(),
@@ -395,7 +408,7 @@ impl OAuthRefreshCoordinator {
                     if error_code.is_empty() {
                         String::new()
                     } else {
-                        format!(": {error_code}")
+                        format!(": {}", sanitize_remote_text(error_code))
                     }
                 ),
             });
@@ -405,12 +418,11 @@ impl OAuthRefreshCoordinator {
             &descriptor.provider,
             &current.scopes,
             response.body.as_slice(),
-            self.store.clock().now_unix_ms(),
+            store.clock().now_unix_ms(),
         )?;
 
         let merged = merge_refreshed_oauth(current, &refreshed);
-        self.store
-            .update_credential_secret(credential_id, &CredentialSecret::oauth(merged))
+        store.update_credential_secret(credential_id, &CredentialSecret::oauth(merged))
     }
 
     fn descriptor_for(&self, provider: &ProviderId) -> Result<OAuthProviderDescriptor, AuthError> {
@@ -439,7 +451,9 @@ fn merge_refreshed_oauth(
             .refresh_token
             .clone()
             .or_else(|| existing.refresh_token.clone()),
-        expires_at_unix_ms: refreshed.expires_at_unix_ms.or(existing.expires_at_unix_ms),
+        // The stored expiry belongs to the old access token. Without `expires_in` the new expiry is
+        // unknown, and the old one would mark the new token as expired.
+        expires_at_unix_ms: refreshed.expires_at_unix_ms,
         scopes: if refreshed.scopes.is_empty() {
             existing.scopes.clone()
         } else {

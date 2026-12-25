@@ -14,8 +14,9 @@ use std::{
 use async_trait::async_trait;
 use oms_auth::{
     AuthError, CredentialSecret, CredentialStore, DeviceCodeFlowOptions, LoopbackCallbackConfig,
-    OAuthEngine, OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport, OAuthSleeper, OAuthState,
-    OAuthTokenSecret, PkceVerifier, ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes,
+    LoopbackCallbackListener, MAX_CALLBACK_HTTP_BYTES, OAuthEngine, OAuthHttpRequest,
+    OAuthHttpResponse, OAuthHttpTransport, OAuthSleeper, OAuthState, OAuthTokenSecret,
+    PkceVerifier, ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes,
     builtin_oauth_descriptor, builtin_oauth_descriptors, parse_manual_callback_input,
 };
 use oms_platform_user::vault::{MasterKeyBytes, MasterKeyStore, VaultError};
@@ -549,6 +550,78 @@ async fn fails_closed_when_device_code_expires_or_hits_poll_limit_or_is_denied()
     assert!(matches!(exp_err, Err(AuthError::DeviceCodeExpired { .. })));
 }
 
+#[tokio::test]
+async fn device_code_login_refuses_unsafe_urls_and_strips_control_characters_from_errors() {
+    let store = memory_store(Arc::new(FixedClock::new(1_700_000_000_000)));
+
+    for unsafe_uri in [
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "http://auth.x.ai/device",
+        "https://auth.x.ai@evil.example/device",
+    ] {
+        let body = format!(
+            r#"{{"device_code":"dc-1","user_code":"AAA-111","verification_uri":"{unsafe_uri}"}}"#
+        );
+        let transport = Arc::new(MockOAuthTransport::new(vec![json_response(200, &body)]));
+        let engine = OAuthEngine::new(Arc::clone(&store), transport as Arc<dyn OAuthHttpTransport>);
+
+        let login = engine
+            .login_with_device_code(&ProviderId::xai(), DeviceCodeFlowOptions::default(), |_| {
+                panic!("the user must not be asked to open {unsafe_uri}")
+            })
+            .await;
+        assert!(matches!(login, Err(AuthError::OAuthHttp { .. })));
+    }
+
+    let transport = Arc::new(MockOAuthTransport::new(vec![
+        json_response(
+            200,
+            r#"{"device_code":"dc-2","user_code":"BBB-222","verification_uri":"https://auth.x.ai/device"}"#,
+        ),
+        json_response(
+            400,
+            r#"{"error":"access_denied","error_description":"\u001b[2Jrejected\r\n"}"#,
+        ),
+    ]));
+    let engine = OAuthEngine::new(store, transport as Arc<dyn OAuthHttpTransport>);
+    let denied = engine
+        .login_with_device_code(&ProviderId::xai(), DeviceCodeFlowOptions::default(), |_| {})
+        .await;
+    let Err(AuthError::OAuthProviderDenied { description, .. }) = denied else {
+        panic!("expected a denied login, got {denied:?}");
+    };
+    assert_eq!(description.as_deref(), Some("[2Jrejected"));
+}
+
+#[tokio::test]
+async fn loopback_login_survives_connections_without_a_readable_request() {
+    let listener = LoopbackCallbackListener::bind(LoopbackCallbackConfig {
+        timeout: Duration::from_secs(5),
+        ..LoopbackCallbackConfig::default()
+    })
+    .await
+    .unwrap();
+    let port = listener.port();
+
+    let browser = async move {
+        let too_long = vec![b'a'; MAX_CALLBACK_HTTP_BYTES + 1];
+        for probe in [
+            b"\x16\x03\x01\xff\r\n\r\n".as_slice(),
+            b"GET :not-a-port HTTP/1.1\r\n\r\n",
+            &too_long,
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.write_all(probe).await.unwrap();
+        }
+        send_raw_loopback_http(port, "/callback?code=real-code").await
+    };
+
+    let (callback, response) = tokio::join!(listener.wait_for_callback(None, None), browser);
+    assert_eq!(callback.unwrap().code.expose_secret(), "real-code");
+    assert!(response.starts_with("HTTP/1.1 200 OK"));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn coalesces_concurrent_refresh_requests_through_single_flight_lock_and_persists_tokens() {
     const CONCURRENT_CALLERS: usize = 12;
@@ -604,11 +677,11 @@ async fn coalesces_concurrent_refresh_requests_through_single_flight_lock_and_pe
         }));
     }
 
-    // On the `current_thread` runtime, each task executes synchronously from entry through
-    // `store.load_secret()` and `in_flight.lock()` until its first `.await` (the gated transport
-    // send for the leader, or `watch::Receiver::wait_for` for every coalesced follower). Waiting
-    // for the leader to enter transport and for all 12 tasks to start guarantees all 11 followers
-    // are subscribed to the single-flight slot before the HTTP response is released.
+    // On the `current_thread` runtime, each caller executes synchronously from entry through
+    // `store.load_secret()` and `in_flight.lock()` until its first `.await` (the exchange task for
+    // the leader, or `watch::Receiver::wait_for` for every coalesced follower). Waiting for the
+    // exchange to enter transport and for all 12 tasks to start guarantees all 11 followers are
+    // subscribed to the single-flight slot before the HTTP response is released.
     tokio::time::timeout(Duration::from_secs(20), async {
         entered_rx.await.unwrap();
         while entered_tasks.load(Ordering::SeqCst) < CONCURRENT_CALLERS {
@@ -660,6 +733,88 @@ async fn coalesces_concurrent_refresh_requests_through_single_flight_lock_and_pe
         .await
         .unwrap();
     assert!(!adopted.refreshed);
+    assert_eq!(transport.call_count(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_refresh_still_stores_the_rotated_token_and_serves_waiting_callers() {
+    let store = memory_store(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(SecretString::new("expired-access").unwrap())
+                    .with_refresh_token(SecretString::new("single-use-refresh").unwrap())
+                    .with_expires_at_unix_ms(1_699_999_000_000)
+                    .with_email("cancelled@example.com"),
+            ),
+            true,
+        )
+        .unwrap();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let transport = MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{"access_token":"fresh-access","refresh_token":"rotated-refresh","expires_in":3600}"#,
+    )])
+    .with_gate(entered_tx, release_rx);
+    let engine = Arc::new(OAuthEngine::new(Arc::clone(&store), Arc::new(transport)));
+
+    let spawn_caller = || {
+        let engine = Arc::clone(&engine);
+        let credential_id = meta.id;
+        tokio::spawn(async move { engine.ensure_fresh_token(credential_id).await })
+    };
+    let leader = spawn_caller();
+    entered_rx.await.unwrap();
+    let follower = spawn_caller();
+    // Lets the follower join the exchange that is waiting for its response.
+    tokio::task::yield_now().await;
+
+    leader.abort();
+    assert!(leader.await.unwrap_err().is_cancelled());
+    release_tx
+        .send(())
+        .expect("the exchange should outlive the caller that started it");
+
+    let outcome = follower.await.unwrap().unwrap();
+    assert!(outcome.coalesced);
+    let (_, secret) = store.load_secret(meta.id).unwrap();
+    let CredentialSecret::OAuth(oauth) = &secret else {
+        panic!("expected OAuth secret, got {secret:?}");
+    };
+    assert_eq!(
+        oauth.refresh_token.as_ref().unwrap().expose_secret(),
+        "rotated-refresh"
+    );
+}
+
+#[tokio::test]
+async fn refresh_without_expires_in_does_not_keep_the_expiry_of_the_old_token() {
+    let store = memory_store(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let meta = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(SecretString::new("expired-access").unwrap())
+                    .with_refresh_token(SecretString::new("refresh").unwrap())
+                    .with_expires_at_unix_ms(1_699_999_000_000)
+                    .with_email("no-expiry@example.com"),
+            ),
+            true,
+        )
+        .unwrap();
+    let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{"access_token":"fresh-access"}"#,
+    )]));
+    let engine = OAuthEngine::new(store, Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>);
+
+    let refreshed = engine.ensure_fresh_token(meta.id).await.unwrap();
+    assert_eq!(refreshed.meta.expires_at_unix_ms, None);
+
+    // The new token counts as usable, so the next caller does not refresh again.
+    assert!(!engine.ensure_fresh_token(meta.id).await.unwrap().refreshed);
     assert_eq!(transport.call_count(), 1);
 }
 

@@ -15,7 +15,11 @@ use tokio::{
 use url::Url;
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
-use crate::{error::AuthError, oauth::pkce::OAuthState, secret::SecretString};
+use crate::{
+    error::AuthError,
+    oauth::{pkce::OAuthState, sanitize_remote_text},
+    secret::SecretString,
+};
 
 /// Default loopback callback timeout (5 minutes).
 pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -345,18 +349,17 @@ async fn handle_loopback_connection(
     expected_path: &str,
     expected_state: Option<&OAuthState>,
 ) -> ConnectionOutcome {
-    let raw_request = match read_bounded_http_request(&mut stream).await {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            write_http_response(
-                &mut stream,
-                400,
-                "Bad Request",
-                "Invalid OAuth callback request.",
-            )
-            .await;
-            return ConnectionOutcome::Rejected(error);
-        }
+    // Browsers open spare connections and other programs probe local ports. A connection that does
+    // not carry a readable request must not end the login.
+    let Ok(raw_request) = read_bounded_http_request(&mut stream).await else {
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            "Invalid OAuth callback request.",
+        )
+        .await;
+        return ConnectionOutcome::Ignored;
     };
 
     let Ok(text) = std::str::from_utf8(&raw_request) else {
@@ -367,9 +370,7 @@ async fn handle_loopback_connection(
             "Malformed non-UTF-8 OAuth callback request.",
         )
         .await;
-        return ConnectionOutcome::Rejected(AuthError::OAuthCallbackInvalid(
-            "loopback callback request was not valid UTF-8".to_owned(),
-        ));
+        return ConnectionOutcome::Ignored;
     };
 
     let Some(request_line) = text.lines().next() else {
@@ -402,9 +403,7 @@ async fn handle_loopback_connection(
             "Malformed OAuth callback URL.",
         )
         .await;
-        return ConnectionOutcome::Rejected(AuthError::OAuthCallbackInvalid(
-            "malformed loopback callback request target".to_owned(),
-        ));
+        return ConnectionOutcome::Ignored;
     };
 
     if parsed.path() != expected_path {
@@ -474,8 +473,8 @@ fn extract_callback_from_url(
 
     if let Some(error) = error_param {
         return Err(AuthError::OAuthProviderDenied {
-            error,
-            description: error_desc_param,
+            error: sanitize_remote_text(&error),
+            description: error_desc_param.as_deref().map(sanitize_remote_text),
         });
     }
 

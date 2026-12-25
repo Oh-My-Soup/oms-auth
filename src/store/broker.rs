@@ -93,32 +93,10 @@ pub(super) fn register_credential_secret_in_broker(
     );
     let primary_handle = SecretHandleId::new(handle_base.clone())?;
 
-    let mut primary_entry = BrokerSecretEntry::new(
-        primary_handle.clone(),
-        primary_value.expose_secret(),
-        spec.allowed_origins.clone(),
-        spec.allowed_path_prefixes.clone(),
-    )?
-    .with_credential_scope(scope.clone())
-    .with_allowed_methods(spec.allowed_methods.clone())
-    .with_max_redirect_policy(spec.max_redirect_policy.clone());
-
-    if let Some(expires_at) = meta.expires_at_unix_ms {
-        primary_entry = primary_entry.with_expires_at_unix_ms(expires_at);
-    }
-
-    broker.register_secret(primary_entry)?;
-
-    let mut custom_header_handles = BTreeMap::new();
-    let mut registered_extras = Vec::new();
-    for (header_name, header_secret) in extra_headers {
-        let normalized_name = validate_header_name(header_name)?;
-        let header_seg = sanitize_handle_segment(&normalized_name, 48);
-        let extra_handle = SecretHandleId::new(format!("{handle_base}:hdr:{header_seg}"))?;
-
-        let mut extra_entry = BrokerSecretEntry::new(
-            extra_handle.clone(),
-            header_secret.expose_secret(),
+    let scoped_entry = |handle: &SecretHandleId, value: &SecretString| {
+        let entry = BrokerSecretEntry::new(
+            handle.clone(),
+            value.expose_secret(),
             spec.allowed_origins.clone(),
             spec.allowed_path_prefixes.clone(),
         )?
@@ -126,22 +104,26 @@ pub(super) fn register_credential_secret_in_broker(
         .with_allowed_methods(spec.allowed_methods.clone())
         .with_max_redirect_policy(spec.max_redirect_policy.clone());
 
-        if let Some(expires_at) = meta.expires_at_unix_ms {
-            extra_entry = extra_entry.with_expires_at_unix_ms(expires_at);
-        }
+        Ok::<_, AuthError>(match meta.expires_at_unix_ms {
+            Some(expires_at) => entry.with_expires_at_unix_ms(expires_at),
+            None => entry,
+        })
+    };
 
-        if let Err(error) = broker.register_secret(extra_entry) {
-            // Roll back already-registered handles on partial failure (fail-closed).
-            broker.revoke_secret(&primary_handle);
-            for handle in &registered_extras {
-                broker.revoke_secret(handle);
-            }
-            return Err(AuthError::from(error));
-        }
+    // Every entry is built before the first one is registered, so that an invalid header cannot
+    // leave a live secret behind.
+    let mut entries = vec![scoped_entry(&primary_handle, primary_value)?];
+    let mut custom_header_handles = BTreeMap::new();
+    for (index, (header_name, header_secret)) in extra_headers.into_iter().enumerate() {
+        let normalized_name = validate_header_name(header_name)?;
+        let header_seg = sanitize_handle_segment(&normalized_name, 48);
+        // The name is cut to 48 bytes, so only the index keeps the handles of long names apart.
+        let extra_handle = SecretHandleId::new(format!("{handle_base}:hdr{index}:{header_seg}"))?;
 
-        registered_extras.push(extra_handle.clone());
+        entries.push(scoped_entry(&extra_handle, header_secret)?);
         custom_header_handles.insert(normalized_name, extra_handle);
     }
+    register_all(broker, entries)?;
 
     Ok(BrokeredCredentialHandle {
         secret_handle: primary_handle,
@@ -155,6 +137,25 @@ pub(super) fn register_credential_secret_in_broker(
         custom_header_handles,
         expires_at_unix_ms: meta.expires_at_unix_ms,
     })
+}
+
+/// Register all `entries`, or none of them when one is refused.
+fn register_all(
+    broker: &ScopedHttpCredentialBroker,
+    entries: Vec<BrokerSecretEntry>,
+) -> Result<(), AuthError> {
+    let mut registered = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let handle = entry.handle.clone();
+        if let Err(error) = broker.register_secret(entry) {
+            for live_handle in &registered {
+                broker.revoke_secret(live_handle);
+            }
+            return Err(AuthError::from(error));
+        }
+        registered.push(handle);
+    }
+    Ok(())
 }
 
 /// Revoke every [`SecretHandleId`] associated with `handle` from `broker`.
@@ -462,5 +463,34 @@ mod tests {
         .unwrap();
         assert_eq!(custom_handle.credential_header, "x-gateway-key");
         assert_eq!(custom_handle.credential_prefix, None);
+    }
+
+    #[test]
+    fn long_header_names_with_the_same_start_get_their_own_handles() {
+        let broker = ScopedHttpCredentialBroker::new(LiveEpochFence::default()).unwrap();
+        let spec = BrokerRegistrationSpec::bearer(
+            "oms/provider-custom",
+            vec!["https://api.example.com".to_owned()],
+        );
+        let shared_start = "x-".to_owned() + &"a".repeat(60);
+        let first_name = format!("{shared_start}-first");
+        let second_name = format!("{shared_start}-second");
+        let secret = CredentialSecret::api_key(
+            ApiKeySecret::new(SecretString::new("sk-example-key").unwrap())
+                .with_custom_header(&first_name, SecretString::new("first-secret").unwrap())
+                .unwrap()
+                .with_custom_header(&second_name, SecretString::new("second-secret").unwrap())
+                .unwrap(),
+        );
+        let meta = test_meta(30, ProviderId::anthropic(), &secret);
+
+        let handle = register_credential_secret_in_broker(&meta, &secret, &broker, &spec).unwrap();
+
+        assert_ne!(
+            handle.custom_header_handles[&first_name],
+            handle.custom_header_handles[&second_name]
+        );
+        // The API key and both headers are live, so no secret has replaced another one.
+        assert_eq!(revoke_brokered_handle(&broker, &handle), 3);
     }
 }
