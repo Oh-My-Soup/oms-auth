@@ -428,7 +428,9 @@ impl OAuthRefreshCoordinator {
 }
 
 /// Merge newly refreshed token material with preserved stored account/org identity and custom
-/// headers, retaining the existing refresh token when the server omits a rotated one (RFC 6749 §6).
+/// headers, retaining the existing refresh token when the server omits a rotated one (RFC 6749 §6)
+/// and clearing any stale expiry when the refresh response omits optional `expires_in`
+/// (RFC 6749 §5.1).
 fn merge_refreshed_oauth(
     existing: &OAuthTokenSecret,
     refreshed: &OAuthTokenSecret,
@@ -439,7 +441,7 @@ fn merge_refreshed_oauth(
             .refresh_token
             .clone()
             .or_else(|| existing.refresh_token.clone()),
-        expires_at_unix_ms: refreshed.expires_at_unix_ms.or(existing.expires_at_unix_ms),
+        expires_at_unix_ms: refreshed.expires_at_unix_ms,
         scopes: if refreshed.scopes.is_empty() {
             existing.scopes.clone()
         } else {

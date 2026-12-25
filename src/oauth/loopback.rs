@@ -3,7 +3,10 @@
 
 use std::{
     fmt,
+    future::Future,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
+    task::Poll,
     time::Duration,
 };
 
@@ -12,7 +15,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
 };
-use url::Url;
+use url::{Host, Url};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 use crate::{error::AuthError, oauth::pkce::OAuthState, secret::SecretString};
@@ -29,8 +32,14 @@ pub const MAX_CALLBACK_HTTP_BYTES: usize = 16 * 1024;
 /// Per-connection read timeout when receiving the HTTP request head on loopback (`CS-37`).
 const CONNECTION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum number of non-callback probe connections (e.g. `/favicon.ico`) tolerated before failing.
+/// Maximum number of non-callback probe connections (e.g. `/favicon.ico`, idle preconnects)
+/// tolerated before failing (`CS-37`).
 const MAX_IGNORED_CONNECTIONS: u32 = 32;
+
+/// Maximum number of concurrent in-flight loopback connections handled simultaneously so idle
+/// browser speculative preconnect sockets never head-of-line block the real OAuth redirect
+/// (`CS-37`).
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
 
 /// Configuration for [`LoopbackCallbackListener`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,60 +175,16 @@ impl LoopbackCallbackListener {
         manual_paste_rx: Option<oneshot::Receiver<String>>,
     ) -> Result<CallbackAuthorizationCode, AuthError> {
         let timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
+        let local_port = self.port();
         let allow_bare = self.allow_bare_manual_code;
-        let wait_future = async move {
-            match manual_paste_rx {
-                Some(manual_rx) => {
-                    tokio::pin!(manual_rx);
-                    let mut ignored_count: u32 = 0;
-                    loop {
-                        tokio::select! {
-                            accept_res = self.listener.accept() => {
-                                let (stream, _peer) = accept_res.map_err(|source| AuthError::Io {
-                                    context: "accept loopback OAuth callback connection",
-                                    source,
-                                })?;
-                                match handle_loopback_connection(stream, &self.callback_path, expected_state).await {
-                                    ConnectionOutcome::Captured(code) => return Ok(code),
-                                    ConnectionOutcome::Rejected(error) => return Err(error),
-                                    ConnectionOutcome::Ignored => {
-                                        ignored_count = ignored_count.saturating_add(1);
-                                        if ignored_count >= MAX_IGNORED_CONNECTIONS {
-                                            return Err(AuthError::OAuthCallbackInvalid(
-                                                "too many non-callback requests on loopback listener".to_owned(),
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            manual_res = &mut manual_rx => {
-                                match manual_res {
-                                    Ok(raw_input) => {
-                                        return parse_manual_callback_input(
-                                            &raw_input,
-                                            expected_state,
-                                            allow_bare,
-                                        );
-                                    }
-                                    Err(_) => {
-                                        // Manual channel closed without input; continue waiting on loopback.
-                                        return accept_loop_only(
-                                            &self.listener,
-                                            &self.callback_path,
-                                            expected_state,
-                                            ignored_count,
-                                        ).await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                None => {
-                    accept_loop_only(&self.listener, &self.callback_path, expected_state, 0).await
-                }
-            }
-        };
+        let wait_future = accept_loop(
+            &self.listener,
+            &self.callback_path,
+            local_port,
+            expected_state,
+            manual_paste_rx,
+            allow_bare,
+        );
 
         tokio::time::timeout(self.timeout, wait_future)
             .await
@@ -314,27 +279,101 @@ enum ConnectionOutcome {
     Ignored,
 }
 
-async fn accept_loop_only(
+enum ReadRequestError {
+    Timeout,
+    Oversized,
+    Io,
+}
+
+async fn recv_manual_paste(
+    manual_rx: &mut Option<oneshot::Receiver<String>>,
+) -> Option<Result<String, oneshot::error::RecvError>> {
+    match manual_rx {
+        Some(receiver) => Some(receiver.await),
+        None => std::future::pending().await,
+    }
+}
+
+async fn poll_next_outcome(
+    tasks: &mut Vec<Pin<Box<dyn Future<Output = ConnectionOutcome> + Send + '_>>>,
+) -> ConnectionOutcome {
+    std::future::poll_fn(|context| {
+        let mut ready: Option<(usize, ConnectionOutcome)> = None;
+        for (idx, fut) in tasks.iter_mut().enumerate() {
+            if let Poll::Ready(outcome) = fut.as_mut().poll(context) {
+                ready = Some((idx, outcome));
+                break;
+            }
+        }
+        if let Some((idx, outcome)) = ready {
+            drop(tasks.swap_remove(idx));
+            Poll::Ready(outcome)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+async fn accept_loop(
     listener: &TcpListener,
     callback_path: &str,
+    local_port: u16,
     expected_state: Option<&OAuthState>,
-    mut ignored_count: u32,
+    mut manual_paste_rx: Option<oneshot::Receiver<String>>,
+    allow_bare_manual_code: bool,
 ) -> Result<CallbackAuthorizationCode, AuthError> {
+    let mut in_flight: Vec<Pin<Box<dyn Future<Output = ConnectionOutcome> + Send + '_>>> =
+        Vec::new();
+    let mut ignored_count: u32 = 0;
+
     loop {
-        let (stream, _peer) = listener.accept().await.map_err(|source| AuthError::Io {
-            context: "accept loopback OAuth callback connection",
-            source,
-        })?;
-        match handle_loopback_connection(stream, callback_path, expected_state).await {
-            ConnectionOutcome::Captured(code) => return Ok(code),
-            ConnectionOutcome::Rejected(error) => return Err(error),
-            ConnectionOutcome::Ignored => {
-                ignored_count = ignored_count.saturating_add(1);
-                if ignored_count >= MAX_IGNORED_CONNECTIONS {
-                    return Err(AuthError::OAuthCallbackInvalid(
-                        "too many non-callback requests on loopback listener".to_owned(),
-                    ));
+        let can_accept = in_flight.len() < MAX_CONCURRENT_CONNECTIONS;
+        let has_in_flight = !in_flight.is_empty();
+        let has_manual = manual_paste_rx.is_some();
+
+        tokio::select! {
+            manual_res = recv_manual_paste(&mut manual_paste_rx), if has_manual => {
+                match manual_res {
+                    Some(Ok(raw_input)) => {
+                        return parse_manual_callback_input(
+                            &raw_input,
+                            expected_state,
+                            allow_bare_manual_code,
+                        );
+                    }
+                    Some(Err(_)) | None => {
+                        // Manual channel closed without input; continue waiting on loopback.
+                        manual_paste_rx = None;
+                    }
                 }
+            }
+            outcome = poll_next_outcome(&mut in_flight), if has_in_flight => {
+                match outcome {
+                    ConnectionOutcome::Captured(code) => return Ok(code),
+                    ConnectionOutcome::Rejected(error) => return Err(error),
+                    ConnectionOutcome::Ignored => {
+                        ignored_count = ignored_count.saturating_add(1);
+                        if ignored_count >= MAX_IGNORED_CONNECTIONS {
+                            return Err(AuthError::OAuthCallbackInvalid(
+                                "too many non-callback requests on loopback listener".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            }
+            accept_res = listener.accept(), if can_accept => {
+                let (stream, _peer) = accept_res.map_err(|source| AuthError::Io {
+                    context: "accept loopback OAuth callback connection",
+                    source,
+                })?;
+                in_flight.push(Box::pin(handle_loopback_connection(
+                    stream,
+                    callback_path,
+                    local_port,
+                    expected_state,
+                    CONNECTION_READ_TIMEOUT,
+                )));
             }
         }
     }
@@ -343,11 +382,14 @@ async fn accept_loop_only(
 async fn handle_loopback_connection(
     mut stream: TcpStream,
     expected_path: &str,
+    local_port: u16,
     expected_state: Option<&OAuthState>,
+    read_timeout: Duration,
 ) -> ConnectionOutcome {
-    let raw_request = match read_bounded_http_request(&mut stream).await {
+    let raw_request = match read_bounded_http_request(&mut stream, read_timeout).await {
+        Ok(bytes) if bytes.is_empty() => return ConnectionOutcome::Ignored,
         Ok(bytes) => bytes,
-        Err(error) => {
+        Err(ReadRequestError::Oversized) => {
             write_http_response(
                 &mut stream,
                 400,
@@ -355,7 +397,13 @@ async fn handle_loopback_connection(
                 "Invalid OAuth callback request.",
             )
             .await;
-            return ConnectionOutcome::Rejected(error);
+            return ConnectionOutcome::Ignored;
+        }
+        Err(ReadRequestError::Timeout | ReadRequestError::Io) => {
+            // Browser speculative preconnects and stray local probes may sit idle or reset;
+            // ignore them rather than aborting the active login flow (bounded by
+            // MAX_IGNORED_CONNECTIONS).
+            return ConnectionOutcome::Ignored;
         }
     };
 
@@ -367,9 +415,7 @@ async fn handle_loopback_connection(
             "Malformed non-UTF-8 OAuth callback request.",
         )
         .await;
-        return ConnectionOutcome::Rejected(AuthError::OAuthCallbackInvalid(
-            "loopback callback request was not valid UTF-8".to_owned(),
-        ));
+        return ConnectionOutcome::Ignored;
     };
 
     let Some(request_line) = text.lines().next() else {
@@ -393,8 +439,7 @@ async fn handle_loopback_connection(
         return ConnectionOutcome::Ignored;
     }
 
-    let synthetic_url = format!("http://127.0.0.1{target}");
-    let Ok(parsed) = Url::parse(&synthetic_url) else {
+    let Some(parsed) = parse_loopback_request_target(target, local_port) else {
         write_http_response(
             &mut stream,
             400,
@@ -402,9 +447,7 @@ async fn handle_loopback_connection(
             "Malformed OAuth callback URL.",
         )
         .await;
-        return ConnectionOutcome::Rejected(AuthError::OAuthCallbackInvalid(
-            "malformed loopback callback request target".to_owned(),
-        ));
+        return ConnectionOutcome::Ignored;
     };
 
     if parsed.path() != expected_path {
@@ -441,6 +484,42 @@ async fn handle_loopback_connection(
             ConnectionOutcome::Rejected(error)
         }
     }
+}
+
+/// Parse an HTTP/1.1 request target in either RFC 9112 §3.2.1 origin-form (`/callback?...`) or
+/// RFC 9112 §3.2.2 absolute-form (`http://127.0.0.1:<port>/callback?...` /
+/// `http://localhost:<port>/callback?...`), strictly verifying loopback host and local port.
+fn parse_loopback_request_target(target: &str, local_port: u16) -> Option<Url> {
+    if target.starts_with('/') {
+        let synthetic = format!("http://127.0.0.1:{local_port}{target}");
+        let parsed = Url::parse(&synthetic).ok()?;
+        if parsed.host_str() == Some("127.0.0.1") && parsed.port() == Some(local_port) {
+            return Some(parsed);
+        }
+        return None;
+    }
+
+    let is_http_absolute = target
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    if !is_http_absolute {
+        return None;
+    }
+    let parsed = Url::parse(target).ok()?;
+    if parsed.scheme() != "http"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port_or_known_default() != Some(local_port)
+    {
+        return None;
+    }
+    let is_loopback_host = match parsed.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    };
+    is_loopback_host.then_some(parsed)
 }
 
 fn extract_callback_from_url(
@@ -496,25 +575,23 @@ fn extract_callback_from_url(
     })
 }
 
-async fn read_bounded_http_request(stream: &mut TcpStream) -> Result<Vec<u8>, AuthError> {
+async fn read_bounded_http_request(
+    stream: &mut TcpStream,
+    read_timeout: Duration,
+) -> Result<Vec<u8>, ReadRequestError> {
     let mut buffer = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
-    let read_result = tokio::time::timeout(CONNECTION_READ_TIMEOUT, async {
+    let read_result = tokio::time::timeout(read_timeout, async {
         loop {
             let bytes_read = stream
                 .read(&mut chunk)
                 .await
-                .map_err(|source| AuthError::Io {
-                    context: "read loopback OAuth callback request",
-                    source,
-                })?;
+                .map_err(|_| ReadRequestError::Io)?;
             if bytes_read == 0 {
                 break;
             }
             if buffer.len().saturating_add(bytes_read) > MAX_CALLBACK_HTTP_BYTES {
-                return Err(AuthError::OAuthCallbackInvalid(
-                    "loopback callback request exceeded maximum byte limit".to_owned(),
-                ));
+                return Err(ReadRequestError::Oversized);
             }
             if let Some(slice) = chunk.get(..bytes_read) {
                 buffer.extend_from_slice(slice);
@@ -531,9 +608,7 @@ async fn read_bounded_http_request(stream: &mut TcpStream) -> Result<Vec<u8>, Au
 
     match read_result {
         Ok(inner) => inner,
-        Err(_) => Err(AuthError::OAuthCallbackInvalid(
-            "loopback callback connection read timed out".to_owned(),
-        )),
+        Err(_) => Err(ReadRequestError::Timeout),
     }
 }
 
@@ -575,5 +650,67 @@ fn normalize_callback_path(raw: &str) -> Result<String, AuthError> {
         Ok(trimmed.to_owned())
     } else {
         Ok(format!("/{trimmed}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ignores_idle_socket_that_hits_connection_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = OAuthState::new("state-timeout-test").unwrap();
+
+        let _idle_client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (server_stream, _) = listener.accept().await.unwrap();
+        let outcome = handle_loopback_connection(
+            server_stream,
+            "/callback",
+            port,
+            Some(&state),
+            Duration::from_millis(25),
+        )
+        .await;
+        assert!(matches!(outcome, ConnectionOutcome::Ignored));
+    }
+
+    #[test]
+    fn parses_origin_and_rfc9112_loopback_absolute_form_targets_strictly() {
+        let parsed_origin =
+            parse_loopback_request_target("/callback?code=abc&state=xyz", 41_234).unwrap();
+        assert_eq!(parsed_origin.path(), "/callback");
+
+        let parsed_ip = parse_loopback_request_target(
+            "http://127.0.0.1:41234/callback?code=abc&state=xyz",
+            41_234,
+        )
+        .unwrap();
+        assert_eq!(parsed_ip.path(), "/callback");
+
+        let parsed_localhost = parse_loopback_request_target(
+            "http://localhost:41234/callback?code=abc&state=xyz",
+            41_234,
+        )
+        .unwrap();
+        assert_eq!(parsed_localhost.path(), "/callback");
+
+        assert!(
+            parse_loopback_request_target("http://127.0.0.1:9999/callback?code=abc", 41_234)
+                .is_none()
+        );
+        assert!(
+            parse_loopback_request_target("http://evil.example:41234/callback?code=abc", 41_234)
+                .is_none()
+        );
+        assert!(
+            parse_loopback_request_target("https://127.0.0.1:41234/callback?code=abc", 41_234)
+                .is_none()
+        );
+        assert!(
+            parse_loopback_request_target("http://user@127.0.0.1:41234/callback?code=abc", 41_234)
+                .is_none()
+        );
     }
 }

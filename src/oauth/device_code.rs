@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use oms_sdk::Clock;
 use serde_json::Value;
+use url::{Host, Url};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 use crate::{
@@ -35,6 +36,13 @@ pub const HARD_MAX_DEVICE_EXPIRES_SECS: u64 = 1_800;
 
 /// Absolute upper bound on total device-code poll iterations (`CS-37`).
 pub const HARD_MAX_DEVICE_POLLS: u32 = 180;
+
+/// Maximum UTF-8 byte length accepted for RFC 8628 `verification_uri` /
+/// `verification_uri_complete` values (`CS-37`).
+const MAX_VERIFICATION_URI_BYTES: usize = 2_048;
+
+/// Maximum UTF-8 byte length accepted for RFC 8628 `user_code` values (`CS-37`).
+const MAX_USER_CODE_BYTES: usize = 128;
 
 /// Injectable async sleep abstraction allowing deterministic offline device-code tests.
 #[async_trait]
@@ -192,17 +200,52 @@ pub async fn start_device_authorization(
             status: Some(response.status),
             message: "device authorization response missing `device_code`".to_owned(),
         })?;
-    let user_code = non_empty_str(&payload, "user_code").ok_or_else(|| AuthError::OAuthHttp {
-        status: Some(response.status),
-        message: "device authorization response missing `user_code`".to_owned(),
-    })?;
-    let verification_uri = non_empty_str(&payload, "verification_uri")
-        .or_else(|| non_empty_str(&payload, "verification_url"))
+    let user_code_raw = payload
+        .get("user_code")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AuthError::OAuthHttp {
+            status: Some(response.status),
+            message: "device authorization response missing `user_code`".to_owned(),
+        })?;
+    let user_code = validate_user_code(user_code_raw, response.status)?;
+    let verification_uri_raw = payload
+        .get("verification_uri")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("verification_url").and_then(Value::as_str))
         .ok_or_else(|| AuthError::OAuthHttp {
             status: Some(response.status),
             message: "device authorization response missing `verification_uri`".to_owned(),
         })?;
-    let verification_uri_complete = non_empty_str(&payload, "verification_uri_complete");
+    let verification_uri =
+        validate_verification_uri(verification_uri_raw, "verification_uri", response.status)?;
+    let verification_uri_complete = match payload.get("verification_uri_complete") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if raw.chars().any(char::is_control) {
+                return Err(AuthError::OAuthHttp {
+                    status: Some(response.status),
+                    message: "device authorization `verification_uri_complete` must not contain control characters"
+                        .to_owned(),
+                });
+            }
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(validate_verification_uri(
+                    raw,
+                    "verification_uri_complete",
+                    response.status,
+                )?)
+            }
+        }
+        Some(_) => {
+            return Err(AuthError::OAuthHttp {
+                status: Some(response.status),
+                message: "device authorization `verification_uri_complete` must be a string"
+                    .to_owned(),
+            });
+        }
+    };
 
     let raw_expires = payload
         .get("expires_in")
@@ -391,6 +434,82 @@ pub(super) fn build_post_request(
         headers,
         body,
     })
+}
+
+fn validate_user_code(raw: &str, status: u16) -> Result<String, AuthError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: "device authorization `user_code` must not contain control characters"
+                .to_owned(),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_USER_CODE_BYTES {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: format!(
+                "device authorization `user_code` must be 1..={MAX_USER_CODE_BYTES} bytes"
+            ),
+        });
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_verification_uri(raw: &str, field: &str, status: u16) -> Result<String, AuthError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: format!(
+                "device authorization `{field}` must not contain control or terminal escape characters"
+            ),
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_VERIFICATION_URI_BYTES {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: format!(
+                "device authorization `{field}` must be 1..={MAX_VERIFICATION_URI_BYTES} bytes"
+            ),
+        });
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: format!("device authorization `{field}` must not contain whitespace"),
+        });
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| AuthError::OAuthHttp {
+        status: Some(status),
+        message: format!("device authorization `{field}` is not a valid URL"),
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: format!("device authorization `{field}` must not contain embedded userinfo"),
+        });
+    }
+    let is_loopback_host = match parsed.host() {
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(Host::Ipv6(addr)) => addr.is_loopback(),
+        None => false,
+    };
+    let scheme_allowed = match parsed.scheme() {
+        "https" => parsed.host().is_some(),
+        "http" => is_loopback_host,
+        _ => false,
+    };
+    if !scheme_allowed || parsed.cannot_be_a_base() {
+        return Err(AuthError::OAuthHttp {
+            status: Some(status),
+            message: format!(
+                "device authorization `{field}` must use https:// (or loopback http://)"
+            ),
+        });
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn non_empty_str(value: &Value, field: &str) -> Option<String> {
