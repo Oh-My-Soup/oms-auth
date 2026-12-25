@@ -15,9 +15,9 @@ use oms_auth::{
     AccountPoolFilter, AccountPoolManager, AccountRoutingPolicy, AccountUsageMetrics,
     AgentAccountPools, ApiKeySecret, AuthCascadeConfig, AuthError, AuthFailureSignal, BlockScope,
     BrokerRegistrationSpec, CascadeAttemptOutcome, CascadeError, CascadeStepEvent,
-    CredentialSecret, CredentialStore, DryBalanceOptions, DryBalanceSelectionReason, OAuthEngine,
-    OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport, OAuthTokenSecret, ProviderId,
-    SecretString, SelectionOptions, VaultKeyLocator, ZeroizingBytes,
+    CredentialSecret, CredentialStore, DryBalanceOptions, DryBalanceSelectionReason,
+    HARD_MAX_COOLDOWN_MS, OAuthEngine, OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport,
+    OAuthTokenSecret, ProviderId, SecretString, SelectionOptions, VaultKeyLocator, ZeroizingBytes,
     compute_rate_limit_cooldown_ms,
 };
 use oms_contracts::SessionId;
@@ -1070,6 +1070,46 @@ fn preserves_winning_block_metadata_and_parses_long_retry_after_strictly() {
     assert_eq!(
         compute_rate_limit_cooldown_ms(&five_min_ms_headers, 1_700_000_000_000, 60_000),
         (300_000, true)
+    );
+
+    // When both headers are present, the longer valid server-requested delay wins (CS-85).
+    let dual_headers = BTreeMap::from([
+        ("retry-after-ms".to_owned(), "500".to_owned()),
+        ("Retry-After".to_owned(), "30".to_owned()),
+    ]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&dual_headers, 1_700_000_000_000, 60_000),
+        (30_000, true)
+    );
+
+    // Zero server delay still falls back to default_ms with provider_timed = false.
+    let zero_headers = BTreeMap::from([("Retry-After".to_owned(), "0".to_owned())]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&zero_headers, 1_700_000_000_000, 60_000),
+        (60_000, false)
+    );
+
+    // Delays exceeding 7 days (seconds, IMF-fixdate, and u64-overflowing retry-after-ms) clamp to HARD_MAX_COOLDOWN_MS.
+    let over_seven_days_secs = BTreeMap::from([("Retry-After".to_owned(), "1000000".to_owned())]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&over_seven_days_secs, 1_445_412_480_000, 60_000),
+        (HARD_MAX_COOLDOWN_MS, true)
+    );
+    let over_seven_days_date = BTreeMap::from([(
+        "Retry-After".to_owned(),
+        "Wed, 04 Nov 2015 07:28:00 GMT".to_owned(),
+    )]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&over_seven_days_date, 1_445_412_480_000, 60_000),
+        (HARD_MAX_COOLDOWN_MS, true)
+    );
+    let overflowing_ms = BTreeMap::from([(
+        "retry-after-ms".to_owned(),
+        "99999999999999999999999999999".to_owned(),
+    )]);
+    assert_eq!(
+        compute_rate_limit_cooldown_ms(&overflowing_ms, 1_700_000_000_000, 60_000),
+        (HARD_MAX_COOLDOWN_MS, true)
     );
 
     // Malformed / injected retry-after-ms and Retry-After values (signs, CRLF, controls) fail closed.
