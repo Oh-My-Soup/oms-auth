@@ -493,7 +493,9 @@ fn parse_loopback_request_target(target: &str, local_port: u16) -> Option<Url> {
     if target.starts_with('/') {
         let synthetic = format!("http://127.0.0.1:{local_port}{target}");
         let parsed = Url::parse(&synthetic).ok()?;
-        if parsed.host_str() == Some("127.0.0.1") && parsed.port() == Some(local_port) {
+        if parsed.host_str() == Some("127.0.0.1")
+            && parsed.port_or_known_default() == Some(local_port)
+        {
             return Some(parsed);
         }
         return None;
@@ -681,6 +683,25 @@ mod tests {
         let parsed_origin =
             parse_loopback_request_target("/callback?code=abc&state=xyz", 41_234).unwrap();
         assert_eq!(parsed_origin.path(), "/callback");
+
+        // Port 80 is normalized to `port() == None` by `url::Url`; both origin-form and
+        // absolute-form (explicit `:80` and implicit default port) must succeed when listening on
+        // port 80.
+        let parsed_origin_80 =
+            parse_loopback_request_target("/callback?code=abc&state=xyz", 80).unwrap();
+        assert_eq!(parsed_origin_80.path(), "/callback");
+        let parsed_abs_explicit_80 =
+            parse_loopback_request_target("http://127.0.0.1:80/callback?code=abc&state=xyz", 80)
+                .unwrap();
+        assert_eq!(parsed_abs_explicit_80.path(), "/callback");
+        let parsed_abs_default_80 =
+            parse_loopback_request_target("http://127.0.0.1/callback?code=abc&state=xyz", 80)
+                .unwrap();
+        assert_eq!(parsed_abs_default_80.path(), "/callback");
+        let parsed_localhost_default_80 =
+            parse_loopback_request_target("http://localhost/callback?code=abc&state=xyz", 80)
+                .unwrap();
+        assert_eq!(parsed_localhost_default_80.path(), "/callback");
 
         let parsed_ip = parse_loopback_request_target(
             "http://127.0.0.1:41234/callback?code=abc&state=xyz",
