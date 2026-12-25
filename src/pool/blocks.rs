@@ -6,7 +6,7 @@
 
 use std::{collections::BTreeMap, fmt};
 
-use oms_provider_support::retry::{RetryPolicy, parse_retry_after, parse_retry_after_ms};
+use oms_provider_support::retry::{RetryPolicy, parse_retry_after_headers};
 use rusqlite::params;
 
 use crate::{
@@ -308,9 +308,9 @@ pub(super) fn prune_expired_blocks(
 }
 
 /// Derive a bounded cooldown duration from HTTP response headers (`retry-after-ms`, `retry-after`)
-/// via [`oms_provider_support::retry::parse_retry_after_ms`] and
-/// [`oms_provider_support::retry::parse_retry_after`], clamping valid durations up to
-/// [`HARD_MAX_COOLDOWN_MS`] (7 days), and falling back to `default_ms`.
+/// via [`oms_provider_support::retry::parse_retry_after_headers`], selecting the longer valid
+/// server-requested delay, clamping non-zero durations up to [`HARD_MAX_COOLDOWN_MS`] (7 days),
+/// and falling back to `default_ms`.
 ///
 /// Returns `(duration_ms, provider_timed)`.
 #[must_use]
@@ -319,21 +319,10 @@ pub fn compute_rate_limit_cooldown_ms(
     now_unix_ms: u64,
     default_ms: u64,
 ) -> (u64, bool) {
-    if let Some(raw_ms) = header_ignore_case(headers, "retry-after-ms") {
-        if let Some(duration) = parse_retry_after_ms(raw_ms) {
-            let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-            if ms > 0 {
-                return (ms.min(HARD_MAX_COOLDOWN_MS), true);
-            }
-        }
-    }
-
-    if let Some(retry_after_raw) = header_ignore_case(headers, "retry-after") {
-        if let Some(duration) = parse_retry_after(retry_after_raw, now_unix_ms) {
-            let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-            if ms > 0 {
-                return (ms.min(HARD_MAX_COOLDOWN_MS), true);
-            }
+    if let Some(duration) = parse_retry_after_headers(headers, now_unix_ms) {
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        if ms > 0 {
+            return (ms.min(HARD_MAX_COOLDOWN_MS), true);
         }
     }
 
@@ -345,14 +334,4 @@ pub fn compute_rate_limit_cooldown_ms(
         default_ms
     };
     (fallback.clamp(1, HARD_MAX_COOLDOWN_MS), false)
-}
-
-fn header_ignore_case<'map>(
-    headers: &'map BTreeMap<String, String>,
-    target: &str,
-) -> Option<&'map str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(target))
-        .map(|(_, value)| value.as_str())
 }
