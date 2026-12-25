@@ -30,9 +30,9 @@ use self::{
     broker::register_credential_secret_in_broker,
     bundle::{BundleInnerEntry, open_bundle_entries, seal_bundle_entries},
     rows::{
-        ExtractedMetaFields, PlaintextPayload, existing_id_for_identity_locked,
-        fetch_meta_by_id_locked, list_meta_locked, load_secret_locked, seal_secret_for_row,
-        unseal_all_rows_locked, upsert_row_locked,
+        PlaintextPayload, existing_id_for_identity_locked, fetch_meta_by_id_locked,
+        list_meta_locked, load_secret_locked, unseal_all_rows_locked, update_secret_locked,
+        upsert_row_locked,
     },
     schema::{db_error, harden_sqlite_db_files, initialize_connection, prepare_private_db_path},
 };
@@ -46,7 +46,7 @@ pub use self::{
 use crate::{
     crypto::{CredentialCipher, SealedPayload, row_aad},
     error::AuthError,
-    secret::{CredentialKind, CredentialSecret},
+    secret::{CredentialKind, CredentialSecret, OAuthTokenSecret},
     types::{
         AccountIdentityKey, BrokerRegistrationSpec, BrokeredCredentialHandle, CredentialId,
         ProviderId, StoredCredentialMeta, derive_account_identity_key,
@@ -266,60 +266,53 @@ impl CredentialStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let cipher = self.cipher.read().unwrap_or_else(PoisonError::into_inner);
+        update_secret_locked(&connection, &cipher, credential_id, secret, now_ms)
+    }
 
-        let existing: Option<(String, String)> = connection
-            .query_row(
-                "SELECT row_uuid, provider FROM auth_credentials WHERE id = ?1",
-                [u64_to_i64(credential_id.as_u64())],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|error| db_error("lookup credential for update", &error))?;
+    /// Store the result of a refresh that was made with the tokens in `used`.
+    ///
+    /// While the request was running, a new login may have replaced those tokens, or the credential
+    /// may have been disabled. Neither may be undone, so the row changes only if it still holds
+    /// `used` and is active. After a new login, its metadata is returned.
+    pub(crate) fn store_refreshed_oauth<F>(
+        &self,
+        credential_id: CredentialId,
+        used: &OAuthTokenSecret,
+        merge: F,
+    ) -> Result<StoredCredentialMeta, AuthError>
+    where
+        F: FnOnce(&OAuthTokenSecret) -> OAuthTokenSecret,
+    {
+        let now_ms = self.clock.now_unix_ms();
+        let mut connection = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cipher = self.cipher.read().unwrap_or_else(PoisonError::into_inner);
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| db_error("begin refreshed token transaction", &error))?;
 
-        let Some((row_uuid, provider_raw)) = existing else {
-            return Err(AuthError::CredentialNotFound { credential_id });
+        let (meta, secret) = load_secret_locked(&transaction, &cipher, credential_id)?;
+        if let Some(reason) = &meta.disabled_reason {
+            return Err(AuthError::InvalidCredential(format!(
+                "credential {credential_id} was disabled ({reason}) during its refresh"
+            )));
+        }
+        let CredentialSecret::OAuth(latest) = &secret else {
+            return Ok(meta);
         };
+        if latest.access_token != used.access_token || latest.refresh_token != used.refresh_token {
+            return Ok(meta);
+        }
 
-        let kind_str = secret.kind().as_str();
-        let sealed = seal_secret_for_row(&cipher, &row_uuid, &provider_raw, kind_str, secret)?;
-        let fields = ExtractedMetaFields::from_secret(secret)?;
-
-        connection
-            .execute(
-                "UPDATE auth_credentials
-                 SET credential_kind = ?1,
-                     sealed_data = ?2,
-                     salt = ?3,
-                     account_id = ?4,
-                     email = ?5,
-                     label = ?6,
-                     org_id = ?7,
-                     org_name = ?8,
-                     scopes_json = ?9,
-                     custom_header_names_json = ?10,
-                     expires_at_unix_ms = ?11,
-                     updated_at_unix_ms = ?12
-                 WHERE id = ?13",
-                params![
-                    kind_str,
-                    sealed.ciphertext_b64,
-                    sealed.salt_b64,
-                    fields.account_id,
-                    fields.email,
-                    fields.label,
-                    fields.org_id,
-                    fields.org_name,
-                    fields.scopes_json,
-                    fields.custom_header_names_json,
-                    fields.expires_at_i64,
-                    u64_to_i64(now_ms),
-                    u64_to_i64(credential_id.as_u64()),
-                ],
-            )
-            .map_err(|error| db_error("update sealed credential row", &error))?;
-
-        fetch_meta_by_id_locked(&connection, credential_id)?
-            .ok_or(AuthError::CredentialNotFound { credential_id })
+        let merged = CredentialSecret::oauth(merge(latest));
+        merged.validate()?;
+        let updated = update_secret_locked(&transaction, &cipher, credential_id, &merged, now_ms)?;
+        transaction
+            .commit()
+            .map_err(|error| db_error("commit refreshed token transaction", &error))?;
+        Ok(updated)
     }
 
     /// Retrieve non-secret metadata for a single credential row by [`CredentialId`].

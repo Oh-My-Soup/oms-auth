@@ -149,6 +149,13 @@ impl<'de> Deserialize<'de> for AccountPoolFilter {
         let mut filter = Self::unrestricted();
         for (provider_raw, keys_raw) in raw {
             let provider = ProviderId::new(provider_raw).map_err(serde::de::Error::custom)?;
+            // Two spellings of one provider would otherwise replace each other's allow-list.
+            if filter.is_restricted(&provider) {
+                return Err(serde::de::Error::custom(format!(
+                    "provider `{provider}` is listed more than once in an account pool"
+                )));
+            }
+
             let mut keys = Vec::with_capacity(keys_raw.len().min(MAX_ACCOUNTS_PER_PROVIDER_POOL));
             for key_raw in keys_raw {
                 keys.push(AccountIdentityKey::new(key_raw).map_err(serde::de::Error::custom)?);
@@ -332,6 +339,14 @@ mod tests {
 
         let invalid = r#"{"reviewer":{"anthropic":["  padded@example.com  "]}}"#;
         assert!(serde_json::from_str::<AgentAccountPools>(invalid).is_err());
+    }
+
+    #[test]
+    fn pool_filter_rejects_two_spellings_of_one_provider() {
+        let duplicated =
+            r#"{"Anthropic":["email:a@example.com"],"anthropic":["email:b@example.com"]}"#;
+
+        assert!(serde_json::from_str::<AccountPoolFilter>(duplicated).is_err());
     }
 
     #[test]

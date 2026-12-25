@@ -17,7 +17,7 @@ use crate::{
     oauth::{
         OAuthHttpRequest, OAuthHttpTransport,
         descriptors::{OAuthProviderDescriptor, TokenRequestEncoding},
-        parse_token_response_body,
+        parse_token_response_body, sanitize_remote_text,
     },
     secret::{OAuthTokenSecret, SecretString, ZeroizingBytes},
 };
@@ -357,7 +357,7 @@ pub async fn poll_device_token(
                 let description = parsed
                     .get("error_description")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(sanitize_remote_text);
                 return Err(AuthError::OAuthProviderDenied {
                     error: "access_denied".to_owned(),
                     description,
@@ -367,9 +367,9 @@ pub async fn poll_device_token(
                 let description = parsed
                     .get("error_description")
                     .and_then(Value::as_str)
-                    .map(str::to_owned);
+                    .map(sanitize_remote_text);
                 return Err(AuthError::OAuthProviderDenied {
-                    error: other.to_owned(),
+                    error: sanitize_remote_text(other),
                     description,
                 });
             }

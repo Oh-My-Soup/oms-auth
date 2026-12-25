@@ -8,6 +8,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError, RwLock},
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -19,12 +20,16 @@ use crate::{
         OAuthHttpTransport,
         descriptors::{DEFAULT_REFRESH_WINDOW_MS, OAuthProviderDescriptor},
         device_code::build_post_request,
-        parse_token_response_body,
+        parse_token_response_body, sanitize_remote_text,
     },
     secret::{CredentialSecret, OAuthTokenSecret, SecretString},
     store::CredentialStore,
     types::{CredentialId, ProviderId, StoredCredentialMeta},
 };
+
+/// Longest time one refresh request may take, whatever the transport does (`CS-37`). It is well
+/// above the timeout of the default transport, because giving up may lose a rotated token.
+const MAX_REFRESH_REQUEST_TIME: Duration = Duration::from_secs(120);
 
 /// Result of a token freshness check or refresh exchange.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,6 +206,24 @@ impl OAuthRefreshCoordinator {
         force_refresh: bool,
         rejected_access_token: Option<&SecretString>,
     ) -> Result<RefreshOutcome, AuthError> {
+        loop {
+            let outcome = self
+                .try_refresh(credential_id, force_refresh, rejected_access_token)
+                .await?;
+            if let Some(outcome) = outcome {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Refresh once, or join a refresh that is already running. `None` means that the joined one
+    /// has kept the token that this caller wants to replace, so the caller has to try again.
+    async fn try_refresh(
+        &self,
+        credential_id: CredentialId,
+        force_refresh: bool,
+        rejected_access_token: Option<&SecretString>,
+    ) -> Result<Option<RefreshOutcome>, AuthError> {
         let (initial_meta, initial_secret) = self.store.load_secret(credential_id)?;
         if let Some(reason) = &initial_meta.disabled_reason {
             return Err(AuthError::InvalidCredential(format!(
@@ -208,36 +231,29 @@ impl OAuthRefreshCoordinator {
             )));
         }
         let CredentialSecret::OAuth(ref initial_oauth) = initial_secret else {
-            return Ok(RefreshOutcome {
+            return Ok(Some(RefreshOutcome {
                 meta: initial_meta,
                 refreshed: false,
                 coalesced: false,
-            });
+            }));
         };
 
         let descriptor = self.descriptor_for(&initial_meta.provider)?;
         let skew_ms = descriptor.refresh_window_ms;
         let now_ms = self.store.clock().now_unix_ms();
 
-        if !force_refresh && !initial_oauth.needs_refresh(now_ms, skew_ms) {
-            return Ok(RefreshOutcome {
+        // A forced refresh that names no token replaces the one that is stored now.
+        let unwanted = force_refresh
+            .then(|| rejected_access_token.unwrap_or(&initial_oauth.access_token))
+            .cloned();
+        let is_rejected = force_refresh
+            && rejected_access_token.is_none_or(|token| initial_oauth.access_token == *token);
+        if !is_rejected && !initial_oauth.needs_refresh(now_ms, skew_ms) {
+            return Ok(Some(RefreshOutcome {
                 meta: initial_meta,
                 refreshed: false,
                 coalesced: false,
-            });
-        }
-        if force_refresh {
-            if let Some(rejected) = rejected_access_token {
-                if initial_oauth.access_token != *rejected
-                    && !initial_oauth.needs_refresh(now_ms, skew_ms)
-                {
-                    return Ok(RefreshOutcome {
-                        meta: initial_meta,
-                        refreshed: false,
-                        coalesced: false,
-                    });
-                }
-            }
+            }));
         }
 
         // Single-flight coordination per CredentialId.
@@ -276,11 +292,14 @@ impl OAuthRefreshCoordinator {
                         });
                     }
                 };
-                Ok(RefreshOutcome {
+                if self.still_stores(credential_id, unwanted.as_ref())? {
+                    return Ok(None);
+                }
+                Ok(Some(RefreshOutcome {
                     meta,
                     refreshed: true,
                     coalesced: true,
-                })
+                }))
             }
             Ok(slot) => {
                 let guard = FlightCleanupGuard {
@@ -289,34 +308,61 @@ impl OAuthRefreshCoordinator {
                     slot,
                     published: false,
                 };
-                match self
-                    .execute_refresh_exchange(credential_id, &descriptor, force_refresh)
-                    .await
-                {
-                    Ok(meta) => {
-                        guard.publish(FlightResult::Success(Box::new(meta.clone())));
-                        Ok(RefreshOutcome {
-                            meta,
-                            refreshed: true,
-                            coalesced: false,
-                        })
-                    }
-                    Err(error) => {
-                        guard.publish(FlightResult::from_error(&error));
-                        Err(error)
-                    }
-                }
+                let store = Arc::clone(&self.store);
+                let transport = Arc::clone(&self.transport);
+                // The server may rotate the refresh token as soon as it gets the request. In a task
+                // of its own, the exchange still stores the new token when this caller is cancelled.
+                // `MAX_REFRESH_REQUEST_TIME` bounds how long the task can live.
+                let exchange = tokio::spawn(async move {
+                    let result = Self::execute_refresh_exchange(
+                        &store,
+                        transport.as_ref(),
+                        credential_id,
+                        &descriptor,
+                        unwanted.as_ref(),
+                    )
+                    .await;
+                    guard.publish(match &result {
+                        Ok(meta) => FlightResult::Success(Box::new(meta.clone())),
+                        Err(error) => FlightResult::from_error(error),
+                    });
+                    result
+                });
+                let meta = exchange.await.map_err(|_| AuthError::OAuthHttp {
+                    status: None,
+                    message: "OAuth refresh task stopped before it had a result".to_owned(),
+                })??;
+                Ok(Some(RefreshOutcome {
+                    meta,
+                    refreshed: true,
+                    coalesced: false,
+                }))
             }
         }
     }
 
-    async fn execute_refresh_exchange(
+    /// Whether the store still holds the access token that the caller wants to replace.
+    fn still_stores(
         &self,
         credential_id: CredentialId,
+        unwanted: Option<&SecretString>,
+    ) -> Result<bool, AuthError> {
+        let Some(unwanted) = unwanted else {
+            return Ok(false);
+        };
+
+        let (_, secret) = self.store.load_secret(credential_id)?;
+        Ok(matches!(&secret, CredentialSecret::OAuth(oauth) if oauth.access_token == *unwanted))
+    }
+
+    async fn execute_refresh_exchange(
+        store: &CredentialStore,
+        transport: &dyn OAuthHttpTransport,
+        credential_id: CredentialId,
         descriptor: &OAuthProviderDescriptor,
-        force_refresh: bool,
+        unwanted: Option<&SecretString>,
     ) -> Result<StoredCredentialMeta, AuthError> {
-        let (meta, secret) = self.store.load_secret(credential_id)?;
+        let (meta, secret) = store.load_secret(credential_id)?;
         if let Some(reason) = &meta.disabled_reason {
             return Err(AuthError::InvalidCredential(format!(
                 "credential {credential_id} is disabled ({reason}) and cannot be refreshed"
@@ -326,13 +372,16 @@ impl OAuthRefreshCoordinator {
             return Ok(meta);
         };
 
-        let now_ms = self.store.clock().now_unix_ms();
+        let now_ms = store.clock().now_unix_ms();
         let skew_ms = if descriptor.refresh_window_ms > 0 {
             descriptor.refresh_window_ms
         } else {
             DEFAULT_REFRESH_WINDOW_MS
         };
-        if !force_refresh && !current.needs_refresh(now_ms, skew_ms) {
+        // Another caller may have stored a new token since this one looked. Refreshing again would
+        // use up its refresh token for nothing.
+        let is_unwanted = unwanted.is_some_and(|token| current.access_token == *token);
+        if !is_unwanted && !current.needs_refresh(now_ms, skew_ms) {
             return Ok(meta);
         }
 
@@ -360,7 +409,15 @@ impl OAuthRefreshCoordinator {
             descriptor.token_encoding,
             &fields,
         )?;
-        let response = self.transport.send(request).await?;
+        let response = tokio::time::timeout(MAX_REFRESH_REQUEST_TIME, transport.send(request))
+            .await
+            .map_err(|_| AuthError::OAuthHttp {
+                status: None,
+                message: format!(
+                    "OAuth token refresh timed out for `{}`",
+                    descriptor.provider
+                ),
+            })??;
         let parsed_body: Value =
             serde_json::from_slice(response.body.as_slice()).unwrap_or(Value::Null);
 
@@ -380,7 +437,7 @@ impl OAuthRefreshCoordinator {
                 let reason = if error_desc.is_empty() {
                     error_code.to_owned()
                 } else {
-                    format!("{error_code}: {error_desc}")
+                    format!("{error_code}: {}", sanitize_remote_text(error_desc))
                 };
                 return Err(AuthError::OAuthGrantRevoked {
                     provider: descriptor.provider.clone(),
@@ -395,7 +452,7 @@ impl OAuthRefreshCoordinator {
                     if error_code.is_empty() {
                         String::new()
                     } else {
-                        format!(": {error_code}")
+                        format!(": {}", sanitize_remote_text(error_code))
                     }
                 ),
             });
@@ -405,12 +462,12 @@ impl OAuthRefreshCoordinator {
             &descriptor.provider,
             &current.scopes,
             response.body.as_slice(),
-            self.store.clock().now_unix_ms(),
+            store.clock().now_unix_ms(),
         )?;
 
-        let merged = merge_refreshed_oauth(current, &refreshed);
-        self.store
-            .update_credential_secret(credential_id, &CredentialSecret::oauth(merged))
+        store.store_refreshed_oauth(credential_id, current, |latest| {
+            merge_refreshed_oauth(latest, &refreshed)
+        })
     }
 
     fn descriptor_for(&self, provider: &ProviderId) -> Result<OAuthProviderDescriptor, AuthError> {
@@ -441,6 +498,8 @@ fn merge_refreshed_oauth(
             .refresh_token
             .clone()
             .or_else(|| existing.refresh_token.clone()),
+        // The stored expiry belongs to the old access token. Without `expires_in` the new expiry is
+        // unknown, and the old one would mark the new token as expired.
         expires_at_unix_ms: refreshed.expires_at_unix_ms,
         scopes: if refreshed.scopes.is_empty() {
             existing.scopes.clone()

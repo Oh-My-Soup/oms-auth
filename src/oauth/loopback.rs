@@ -18,7 +18,11 @@ use tokio::{
 use url::{Host, Url};
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
-use crate::{error::AuthError, oauth::pkce::OAuthState, secret::SecretString};
+use crate::{
+    error::AuthError,
+    oauth::{pkce::OAuthState, sanitize_remote_text},
+    secret::SecretString,
+};
 
 /// Default loopback callback timeout (5 minutes).
 pub const DEFAULT_CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -555,8 +559,8 @@ fn extract_callback_from_url(
 
     if let Some(error) = error_param {
         return Err(AuthError::OAuthProviderDenied {
-            error,
-            description: error_desc_param,
+            error: sanitize_remote_text(&error),
+            description: error_desc_param.as_deref().map(sanitize_remote_text),
         });
     }
 
