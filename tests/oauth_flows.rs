@@ -13,14 +13,14 @@ use std::{
 
 use async_trait::async_trait;
 use oms_auth::{
-    AuthError, CredentialSecret, CredentialStore, DeviceCodeFlowOptions, LoopbackCallbackConfig,
-    LoopbackCallbackListener, MAX_CALLBACK_HTTP_BYTES, OAuthEngine, OAuthHttpRequest,
-    OAuthHttpResponse, OAuthHttpTransport, OAuthSleeper, OAuthState, OAuthTokenSecret,
-    PkceVerifier, ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes,
+    AuthError, CredentialId, CredentialSecret, CredentialStore, DeviceCodeFlowOptions,
+    LoopbackCallbackConfig, LoopbackCallbackListener, MAX_CALLBACK_HTTP_BYTES, OAuthEngine,
+    OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport, OAuthSleeper, OAuthState,
+    OAuthTokenSecret, PkceVerifier, ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes,
     builtin_oauth_descriptor, builtin_oauth_descriptors, parse_manual_callback_input,
 };
 use oms_platform_user::vault::{MasterKeyBytes, MasterKeyStore, VaultError};
-use oms_sdk::FixedClock;
+use oms_sdk::{Clock, FixedClock};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
@@ -816,6 +816,222 @@ async fn refresh_without_expires_in_does_not_keep_the_expiry_of_the_old_token() 
     // The new token counts as usable, so the next caller does not refresh again.
     assert!(!engine.ensure_fresh_token(meta.id).await.unwrap().refreshed);
     assert_eq!(transport.call_count(), 1);
+}
+
+/// Clock that stands still and runs a hook when it is read the next time. The refresh code reads it
+/// right after it has loaded the stored token, so the hook plays another caller at that moment.
+#[derive(Default)]
+struct HookClock {
+    hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Clock for HookClock {
+    fn now_unix_ms(&self) -> u64 {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        1_700_000_000_000
+    }
+}
+
+fn oauth_login(access: &str, refresh: &str, expires_at_unix_ms: u64) -> CredentialSecret {
+    CredentialSecret::oauth(
+        OAuthTokenSecret::new(SecretString::new(access).unwrap())
+            .with_refresh_token(SecretString::new(refresh).unwrap())
+            .with_expires_at_unix_ms(expires_at_unix_ms)
+            .with_email("race@example.com"),
+    )
+}
+
+fn stored_tokens(store: &CredentialStore, credential_id: CredentialId) -> (String, String) {
+    let (_, secret) = store.load_secret(credential_id).unwrap();
+    let CredentialSecret::OAuth(oauth) = &secret else {
+        panic!("expected OAuth secret, got {secret:?}");
+    };
+    (
+        oauth.access_token.expose_secret().to_owned(),
+        oauth
+            .refresh_token
+            .as_ref()
+            .unwrap()
+            .expose_secret()
+            .to_owned(),
+    )
+}
+
+const EXPIRED: u64 = 1_699_999_000_000;
+const VALID: u64 = 1_700_003_600_000;
+const REFRESHED_BODY: &str =
+    r#"{"access_token":"refreshed","refresh_token":"refreshed-refresh","expires_in":3600}"#;
+
+/// Store with one login, whose clock replaces that login by `next` when it is read.
+fn store_that_changes(
+    first: &CredentialSecret,
+    next: CredentialSecret,
+) -> (Arc<CredentialStore>, CredentialId) {
+    let clock = Arc::new(HookClock::default());
+    let store = Arc::new(
+        CredentialStore::open_in_memory(
+            Arc::new(InMemoryMasterKeyStore::default()),
+            VaultKeyLocator::default(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        )
+        .unwrap(),
+    );
+    let credential_id = store
+        .upsert_credential(&ProviderId::anthropic(), first, true)
+        .unwrap()
+        .id;
+
+    let hook_store = Arc::clone(&store);
+    *clock.hook.lock().unwrap() = Some(Box::new(move || {
+        hook_store
+            .update_credential_secret(credential_id, &next)
+            .unwrap();
+    }));
+    (store, credential_id)
+}
+
+#[tokio::test]
+async fn forced_refresh_keeps_a_token_that_was_stored_after_the_first_look() {
+    for names_rejected_token in [true, false] {
+        let (store, credential_id) = store_that_changes(
+            &oauth_login("rejected", "used-refresh", VALID),
+            oauth_login("rotated", "rotated-refresh", VALID),
+        );
+        let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+            200,
+            REFRESHED_BODY,
+        )]));
+        let engine = OAuthEngine::new(
+            Arc::clone(&store),
+            Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+        );
+
+        let rejected = SecretString::new("rejected").unwrap();
+        engine
+            .force_refresh_token(credential_id, names_rejected_token.then_some(&rejected))
+            .await
+            .unwrap();
+
+        assert_eq!(transport.call_count(), 0);
+        assert_eq!(stored_tokens(&store, credential_id).1, "rotated-refresh");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn caller_with_a_rejected_token_does_not_get_it_back_from_a_refresh_that_kept_it() {
+    // The first caller sees an expired token and starts a refresh, which then finds a valid one and
+    // keeps it. The second caller joins that refresh, but the server has rejected the valid token.
+    let (store, credential_id) = store_that_changes(
+        &oauth_login("expired", "first-refresh", EXPIRED),
+        oauth_login("rejected", "second-refresh", VALID),
+    );
+    let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+        200,
+        REFRESHED_BODY,
+    )]));
+    let engine = OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    );
+
+    let rejected = SecretString::new("rejected").unwrap();
+    let (kept, replaced) = tokio::join!(
+        engine.ensure_fresh_token(credential_id),
+        engine.force_refresh_token(credential_id, Some(&rejected)),
+    );
+
+    kept.unwrap();
+    replaced.unwrap();
+    assert_eq!(transport.call_count(), 1);
+    assert_eq!(stored_tokens(&store, credential_id).0, "refreshed");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn late_refresh_does_not_replace_a_newer_login_or_a_disabled_credential() {
+    for disable in [false, true] {
+        let store = memory_store(Arc::new(FixedClock::new(1_700_000_000_000)));
+        let provider = ProviderId::anthropic();
+        let old_login = oauth_login("old", "old-refresh", EXPIRED);
+        let credential_id = store
+            .upsert_credential(&provider, &old_login, true)
+            .unwrap()
+            .id;
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let transport = MockOAuthTransport::new(vec![json_response(200, REFRESHED_BODY)])
+            .with_gate(entered_tx, release_rx);
+        let engine = OAuthEngine::new(Arc::clone(&store), Arc::new(transport));
+
+        let change_during_request = async {
+            entered_rx.await.unwrap();
+            if disable {
+                store.disable_credential(credential_id, "revoked").unwrap();
+            } else {
+                let new_login = oauth_login("new", "new-refresh", VALID);
+                store
+                    .upsert_credential(&provider, &new_login, true)
+                    .unwrap();
+            }
+            release_tx.send(()).unwrap();
+        };
+        let (outcome, ()) = tokio::join!(
+            engine.ensure_fresh_token(credential_id),
+            change_during_request
+        );
+
+        assert_eq!(outcome.is_err(), disable);
+        let expected = if disable { "old" } else { "new" };
+        assert_eq!(stored_tokens(&store, credential_id).0, expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_that_never_answers_does_not_block_the_account() {
+    let store = memory_store(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let credential_id = store
+        .upsert_credential(
+            &ProviderId::anthropic(),
+            &oauth_login("expired", "refresh", EXPIRED),
+            true,
+        )
+        .unwrap()
+        .id;
+    let (entered_tx, _entered_rx) = oneshot::channel();
+    let (_never_sent, release_rx) = oneshot::channel();
+    let transport = MockOAuthTransport::new(vec![json_response(200, REFRESHED_BODY)])
+        .with_gate(entered_tx, release_rx);
+    let engine = OAuthEngine::new(Arc::clone(&store), Arc::new(transport));
+
+    let stuck = tokio::time::timeout(
+        Duration::from_secs(3_600),
+        engine.ensure_fresh_token(credential_id),
+    )
+    .await
+    .expect("the refresh should give up by itself");
+    assert!(matches!(stuck, Err(AuthError::OAuthHttp { .. })));
+
+    engine.ensure_fresh_token(credential_id).await.unwrap();
+    assert_eq!(stored_tokens(&store, credential_id).0, "refreshed");
+}
+
+#[tokio::test]
+async fn device_code_login_refuses_a_user_code_of_control_characters() {
+    let store = memory_store(Arc::new(FixedClock::new(1_700_000_000_000)));
+    let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{"device_code":"dc","user_code":"\u0001\u0002","verification_uri":"https://auth.x.ai/device"}"#,
+    )]));
+    let engine = OAuthEngine::new(store, transport as Arc<dyn OAuthHttpTransport>);
+
+    let login = engine
+        .login_with_device_code(&ProviderId::xai(), DeviceCodeFlowOptions::default(), |_| {
+            panic!("the user must not be asked for an empty code")
+        })
+        .await;
+    assert!(matches!(login, Err(AuthError::OAuthHttp { .. })));
 }
 
 #[tokio::test]

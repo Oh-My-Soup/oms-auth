@@ -299,6 +299,69 @@ pub(super) fn seal_secret_for_row(
     sealed
 }
 
+/// Replace the secret of an existing row, keeping its `row_uuid`, identity and disabled state.
+pub(super) fn update_secret_locked(
+    connection: &Connection,
+    cipher: &CredentialCipher,
+    credential_id: CredentialId,
+    secret: &CredentialSecret,
+    now_ms: u64,
+) -> Result<StoredCredentialMeta, AuthError> {
+    let existing: Option<(String, String)> = connection
+        .query_row(
+            "SELECT row_uuid, provider FROM auth_credentials WHERE id = ?1",
+            [u64_to_i64(credential_id.as_u64())],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|error| db_error("lookup credential for update", &error))?;
+
+    let Some((row_uuid, provider_raw)) = existing else {
+        return Err(AuthError::CredentialNotFound { credential_id });
+    };
+
+    let kind_str = secret.kind().as_str();
+    let sealed = seal_secret_for_row(cipher, &row_uuid, &provider_raw, kind_str, secret)?;
+    let fields = ExtractedMetaFields::from_secret(secret)?;
+
+    connection
+        .execute(
+            "UPDATE auth_credentials
+             SET credential_kind = ?1,
+                 sealed_data = ?2,
+                 salt = ?3,
+                 account_id = ?4,
+                 email = ?5,
+                 label = ?6,
+                 org_id = ?7,
+                 org_name = ?8,
+                 scopes_json = ?9,
+                 custom_header_names_json = ?10,
+                 expires_at_unix_ms = ?11,
+                 updated_at_unix_ms = ?12
+             WHERE id = ?13",
+            params![
+                kind_str,
+                sealed.ciphertext_b64,
+                sealed.salt_b64,
+                fields.account_id,
+                fields.email,
+                fields.label,
+                fields.org_id,
+                fields.org_name,
+                fields.scopes_json,
+                fields.custom_header_names_json,
+                fields.expires_at_i64,
+                u64_to_i64(now_ms),
+                u64_to_i64(credential_id.as_u64()),
+            ],
+        )
+        .map_err(|error| db_error("update sealed credential row", &error))?;
+
+    fetch_meta_by_id_locked(connection, credential_id)?
+        .ok_or(AuthError::CredentialNotFound { credential_id })
+}
+
 pub(super) fn upsert_row_locked(
     connection: &Connection,
     cipher: &CredentialCipher,

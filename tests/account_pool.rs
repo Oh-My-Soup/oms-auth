@@ -561,6 +561,47 @@ async fn rotates_to_sibling_when_401_persists_after_same_account_force_refresh()
 }
 
 #[tokio::test]
+async fn cascade_uses_a_token_that_another_caller_has_stored_during_the_attempt() {
+    let dir = TempDir::new().unwrap();
+    let store = open_file_store(&dir, Arc::new(FixedClock::new(1_700_000_000_000)));
+    let provider = ProviderId::openai_codex();
+    let account = add_oauth_account(&store, &provider, "a@ex.com", "org-1", "old", "ref-1");
+    let transport = Arc::new(QueuedOAuthTransport::new(Vec::new()));
+    let oauth = Arc::new(OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    ));
+    let pool = AccountPoolManager::with_oauth(Arc::clone(&store), oauth);
+
+    let result = pool
+        .execute_with_cascade(
+            &provider,
+            &SelectionOptions::default(),
+            &AuthCascadeConfig::default(),
+            |_meta, attempt| {
+                if attempt == 1 {
+                    add_oauth_account(&store, &provider, "a@ex.com", "org-1", "new", "ref-2");
+                }
+                async move {
+                    if attempt == 1 {
+                        return CascadeAttemptOutcome::AuthFailure(
+                            AuthFailureSignal::unauthorized_401(),
+                        );
+                    }
+                    CascadeAttemptOutcome::<_, ()>::Success("ok")
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result.final_meta.id, account.id);
+    assert_eq!(result.attempts, 2);
+    assert_eq!(result.refreshed_credentials.len(), 0);
+    assert_eq!(transport.call_count(), 0);
+}
+
+#[tokio::test]
 async fn brokered_cascade_rotates_handles_and_revokes_stale_sibling_handle() {
     let dir = TempDir::new().unwrap();
     let clock = Arc::new(FixedClock::new(1_700_000_000_000));

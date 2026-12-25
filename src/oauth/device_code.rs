@@ -195,6 +195,7 @@ pub async fn start_device_authorization(
         })?;
     let user_code = non_empty_str(&payload, "user_code")
         .map(|raw| sanitize_remote_text(&raw))
+        .filter(|code| !code.trim().is_empty())
         .ok_or_else(|| AuthError::OAuthHttp {
             status: Some(response.status),
             message: "device authorization response missing `user_code`".to_owned(),
