@@ -13,17 +13,20 @@ use std::{
 
 use async_trait::async_trait;
 use oms_auth::{
-    AuthError, CredentialId, CredentialSecret, CredentialStore, DeviceCodeFlowOptions,
-    LoopbackCallbackConfig, LoopbackCallbackListener, MAX_CALLBACK_HTTP_BYTES, OAuthEngine,
-    OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport, OAuthSleeper, OAuthState,
-    OAuthTokenSecret, PkceVerifier, ProviderId, SecretString, VaultKeyLocator, ZeroizingBytes,
-    builtin_oauth_descriptor, builtin_oauth_descriptors, parse_manual_callback_input,
+    AuthError, BrokerRegistrationSpec, CredentialId, CredentialSecret, CredentialStore,
+    DeviceCodeFlowOptions, LoopbackCallbackConfig, LoopbackCallbackListener,
+    MAX_CALLBACK_HTTP_BYTES, OAuthEngine, OAuthHttpRequest, OAuthHttpResponse, OAuthHttpTransport,
+    OAuthSleeper, OAuthState, OAuthTokenSecret, PkceVerifier, ProviderId, SecretString,
+    VaultKeyLocator, ZeroizingBytes, builtin_oauth_descriptor, builtin_oauth_descriptors,
+    parse_manual_callback_input, start_device_authorization,
 };
+use oms_contracts::{HttpBrokerRequest, RedirectPolicy};
 use oms_platform_user::vault::{MasterKeyBytes, MasterKeyStore, VaultError};
-use oms_sdk::{Clock, FixedClock};
+use oms_sdk::{Clock, FixedClock, HttpCredentialBroker as _};
+use oms_security_runtime::{LiveEpochFence, ScopedHttpCredentialBroker};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     sync::oneshot,
 };
 use url::Url;
@@ -1122,4 +1125,221 @@ async fn rejects_refresh_for_soft_disabled_oauth_credential_without_network_call
             .as_deref(),
         Some("operator_disabled")
     );
+}
+
+#[tokio::test]
+async fn clears_stale_expiry_when_oauth_refresh_omits_expires_in_and_allows_broker_registration() {
+    let clock = Arc::new(FixedClock::new(2_000));
+    let store = memory_store(Arc::clone(&clock));
+
+    // Seed an OAuth credential that expired at t = 1_000.
+    let meta = store
+        .upsert_credential(
+            &ProviderId::openai_codex(),
+            &CredentialSecret::oauth(
+                OAuthTokenSecret::new(SecretString::new("expired-access-v1").unwrap())
+                    .with_refresh_token(SecretString::new("refresh-v1").unwrap())
+                    .with_expires_at_unix_ms(1_000)
+                    .with_email("no-expiry@example.com"),
+            ),
+            false,
+        )
+        .unwrap();
+
+    // RFC 6749 §5.1 refresh response omits optional `expires_in`.
+    let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{"access_token":"fresh-no-expiry-v2","token_type":"Bearer"}"#,
+    )]));
+    let engine = OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    );
+
+    let first = engine.ensure_fresh_token(meta.id).await.unwrap();
+    assert!(first.refreshed);
+    assert_eq!(first.meta.expires_at_unix_ms, None);
+
+    // Subsequent ensure_fresh_token must NOT loop refreshing against the stale expiry.
+    let second = engine.ensure_fresh_token(meta.id).await.unwrap();
+    assert!(!second.refreshed);
+    assert_eq!(second.meta.expires_at_unix_ms, None);
+    assert_eq!(transport.call_count(), 1);
+
+    // Registering in ScopedHttpCredentialBroker must NOT stamp the old expired timestamp.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0_u8; 1024];
+        let _ = socket.read(&mut buf).await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await
+            .unwrap();
+    });
+
+    let epochs = LiveEpochFence::default();
+    let broker = ScopedHttpCredentialBroker::new(epochs.clone()).unwrap();
+    let spec = BrokerRegistrationSpec::bearer("oms/provider-openai", vec![origin.clone()])
+        .with_allowed_path_prefixes(vec!["/v1/responses".to_owned()]);
+    let handle = store.register_in_broker(meta.id, &broker, &spec).unwrap();
+    assert_eq!(handle.expires_at_unix_ms, None);
+
+    let snapshot = epochs.current();
+    let response = broker
+        .execute_http(HttpBrokerRequest {
+            method: "POST".to_owned(),
+            url: format!("{origin}/v1/responses"),
+            headers: BTreeMap::new(),
+            body: b"{}".to_vec(),
+            secret_handle: Some(handle.secret_handle.clone()),
+            credential_header: Some(handle.credential_header.clone()),
+            credential_prefix: handle.credential_prefix.clone(),
+            credential_scope: Some(handle.credential_scope()),
+            redirect_policy: RedirectPolicy::DenyAll,
+            timeout_ms: 5_000,
+            lease_epoch: snapshot.lease_epoch,
+            policy_epoch: snapshot.policy_epoch,
+            capability_epoch: snapshot.capability_epoch,
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn rejects_unsafe_device_code_verification_uris_and_accepts_loopback_http() {
+    let clock = FixedClock::new(1_700_000_000_000);
+    let descriptor = builtin_oauth_descriptor(&ProviderId::github_copilot()).unwrap();
+
+    for bad_body in [
+        r#"{"device_code":"d1","user_code":"ABCD-1234","verification_uri":"file:///etc/passwd"}"#,
+        r#"{"device_code":"d2","user_code":"ABCD-1234","verification_uri":"javascript:alert(1)"}"#,
+        r#"{"device_code":"d3","user_code":"ABCD-1234","verification_uri":"http://evil.example/device"}"#,
+        r#"{"device_code":"d4","user_code":"ABCD-1234","verification_uri":"https://github.com:secret@evil.example/device"}"#,
+        r#"{"device_code":"d5","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","verification_uri_complete":"javascript:alert(1)\u001b]52;c;abc"}"#,
+        r#"{"device_code":"d6","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device\r\nInjected"}"#,
+        r#"{"device_code":"d7","user_code":"ABCD\u001b[31m1234","verification_uri":"https://github.com/login/device"}"#,
+    ] {
+        let transport = MockOAuthTransport::new(vec![json_response(200, bad_body)]);
+        let err = start_device_authorization(
+            &descriptor,
+            &transport,
+            &clock,
+            DeviceCodeFlowOptions::default(),
+        )
+        .await;
+        assert!(
+            matches!(err, Err(AuthError::OAuthHttp { .. })),
+            "expected unsafe device-code payload to fail closed: {bad_body}"
+        );
+    }
+
+    // Loopback HTTP verification URIs remain allowed for local test harnesses.
+    let loopback_transport = MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{
+            "device_code": "d-ok",
+            "user_code": "OKAY-9999",
+            "verification_uri": "http://127.0.0.1:8080/device",
+            "verification_uri_complete": "http://localhost:8080/device?user_code=OKAY-9999",
+            "expires_in": 300,
+            "interval": 5
+        }"#,
+    )]);
+    let grant = start_device_authorization(
+        &descriptor,
+        &loopback_transport,
+        &clock,
+        DeviceCodeFlowOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        grant.prompt.verification_uri,
+        "http://127.0.0.1:8080/device"
+    );
+    assert_eq!(
+        grant.prompt.verification_uri_complete.as_deref(),
+        Some("http://localhost:8080/device?user_code=OKAY-9999")
+    );
+}
+
+#[tokio::test]
+async fn ignores_idle_preconnect_and_non_utf8_probes_and_accepts_rfc9112_absolute_form_callback() {
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = memory_store(Arc::clone(&clock));
+    let transport = Arc::new(MockOAuthTransport::new(vec![json_response(
+        200,
+        r#"{
+            "access_token": "ant-oat-absolute-form",
+            "refresh_token": "ant-ort-absolute-form",
+            "expires_in": 3600,
+            "account": { "uuid": "acct-abs", "email_address": "abs@example.com" },
+            "organization": { "uuid": "org-abs", "name": "Abs Org" }
+        }"#,
+    )]));
+    let engine = OAuthEngine::new(
+        Arc::clone(&store),
+        Arc::clone(&transport) as Arc<dyn OAuthHttpTransport>,
+    );
+
+    let (auth_tx, auth_rx) = oneshot::channel::<(String, String)>();
+    let anthropic = ProviderId::anthropic();
+    let login_future = engine.login_with_pkce_loopback(
+        &anthropic,
+        LoopbackCallbackConfig {
+            preferred_port: 0,
+            timeout: Duration::from_secs(3),
+            ..LoopbackCallbackConfig::default()
+        },
+        None,
+        |authorize_url, redirect_uri| {
+            auth_tx
+                .send((authorize_url.to_owned(), redirect_uri.to_owned()))
+                .unwrap();
+        },
+    );
+
+    let driver_future = async move {
+        let (authorize_url, redirect_uri) = auth_rx.await.unwrap();
+        let parsed_auth = Url::parse(&authorize_url).unwrap();
+        let state = parsed_auth
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+            .unwrap();
+        let port = Url::parse(&redirect_uri).unwrap().port().unwrap();
+
+        // 1. Keep an idle speculative TCP preconnect open across the entire callback.
+        let _idle_preconnect = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+        // 2. Open and immediately close a 0-byte EOF probe.
+        let eof_probe = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        drop(eof_probe);
+
+        // 3. Send a malformed non-UTF-8 binary probe (e.g. accidental TLS ClientHello).
+        let mut garbage_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        garbage_stream.write_all(b"\xff\xfe\r\n\r\n").await.unwrap();
+        let mut garbage_resp = Vec::new();
+        garbage_stream.read_to_end(&mut garbage_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&garbage_resp).starts_with("HTTP/1.1 400 Bad Request"));
+
+        // 4. Send a valid RFC 9112 absolute-form GET callback.
+        let mut abs_stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let abs_req = format!(
+            "GET http://127.0.0.1:{port}/callback?code=abs-code-123&state={state} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        );
+        abs_stream.write_all(abs_req.as_bytes()).await.unwrap();
+        let mut abs_resp = Vec::new();
+        abs_stream.read_to_end(&mut abs_resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&abs_resp).starts_with("HTTP/1.1 200 OK"));
+    };
+
+    let (login_res, ()) = tokio::join!(login_future, driver_future);
+    let meta = login_res.unwrap();
+    assert_eq!(meta.email.as_deref(), Some("abs@example.com"));
+    assert_eq!(transport.call_count(), 1);
 }

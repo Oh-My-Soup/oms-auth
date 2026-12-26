@@ -8,6 +8,7 @@ use std::{
 
 use oms_contracts::{CredentialScope, SecretHandleId};
 use oms_security_runtime::{BrokerSecretEntry, ScopedHttpCredentialBroker};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     error::AuthError,
@@ -116,9 +117,17 @@ pub(super) fn register_credential_secret_in_broker(
     let mut custom_header_handles = BTreeMap::new();
     for (index, (header_name, header_secret)) in extra_headers.into_iter().enumerate() {
         let normalized_name = validate_header_name(header_name)?;
-        let header_seg = sanitize_handle_segment(&normalized_name, 48);
-        // The name is cut to 48 bytes, so only the index keeps the handles of long names apart.
-        let extra_handle = SecretHandleId::new(format!("{handle_base}:hdr{index}:{header_seg}"))?;
+        if custom_header_handles.contains_key(&normalized_name) {
+            return Err(AuthError::InvalidCredential(format!(
+                "duplicate custom header `{normalized_name}` cannot be registered twice"
+            )));
+        }
+        let header_seg = sanitize_handle_segment(&normalized_name, 32);
+        let header_digest = header_name_digest_hex(&normalized_name);
+        // The name is cut to 32 bytes, so the index and digest keep long names apart.
+        let extra_handle = SecretHandleId::new(format!(
+            "{handle_base}:hdr:{index}:{header_seg}:{header_digest}"
+        ))?;
 
         entries.push(scoped_entry(&extra_handle, header_secret)?);
         custom_header_handles.insert(normalized_name, extra_handle);
@@ -172,6 +181,37 @@ pub fn revoke_brokered_handle(
         }
     }
     revoked
+}
+
+fn nibble_to_hex(nibble: u8) -> char {
+    match nibble & 0x0f {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'a',
+        11 => 'b',
+        12 => 'c',
+        13 => 'd',
+        14 => 'e',
+        _ => 'f',
+    }
+}
+
+fn header_name_digest_hex(normalized_name: &str) -> String {
+    let digest = Sha256::digest(normalized_name.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        hex.push(nibble_to_hex(byte >> 4));
+        hex.push(nibble_to_hex(*byte));
+    }
+    hex
 }
 
 fn sanitize_handle_segment(raw: &str, max_len: usize) -> String {
@@ -463,6 +503,72 @@ mod tests {
         .unwrap();
         assert_eq!(custom_handle.credential_header, "x-gateway-key");
         assert_eq!(custom_handle.credential_prefix, None);
+    }
+
+    #[tokio::test]
+    async fn registers_distinct_broker_handles_for_long_custom_headers_sharing_48_byte_prefix() {
+        let (origin, server_task) = spawn_echo_server(2).await;
+        let epochs = LiveEpochFence::default();
+        let broker = ScopedHttpCredentialBroker::new(epochs.clone()).unwrap();
+
+        let header_a = "x-custom-org-authentication-header-prefix-000001-a";
+        let header_b = "x-custom-org-authentication-header-prefix-000001-b";
+        assert_eq!(header_a.get(..48), header_b.get(..48));
+
+        let api_secret = CredentialSecret::api_key(
+            ApiKeySecret::new(SecretString::new("sk-primary-key").unwrap())
+                .with_custom_header(header_a, SecretString::new("sec-a").unwrap())
+                .unwrap()
+                .with_custom_header(header_b, SecretString::new("sec-b").unwrap())
+                .unwrap(),
+        );
+        let meta = test_meta(30, ProviderId::anthropic(), &api_secret);
+
+        let spec = BrokerRegistrationSpec::bearer(
+            "oms/provider-custom-gateway-with-very-long-instance-name",
+            vec![origin.clone()],
+        )
+        .with_handle_namespace("namespace-with-maximum-length-32")
+        .with_allowed_path_prefixes(vec!["/v1/messages".to_owned()]);
+
+        let handle = register_credential_secret_in_broker(&meta, &api_secret, &broker, &spec)
+            .expect("long headers sharing 48-byte prefix must register without collision");
+        let handle_a = handle.custom_header_handles.get(header_a).unwrap().clone();
+        let handle_b = handle.custom_header_handles.get(header_b).unwrap().clone();
+        assert_ne!(handle_a, handle_b);
+
+        let snapshot = epochs.current();
+        for (hdr_name, hdr_handle) in [(header_a, &handle_a), (header_b, &handle_b)] {
+            let response = broker
+                .execute_http(HttpBrokerRequest {
+                    method: "POST".to_owned(),
+                    url: format!("{origin}/v1/messages"),
+                    headers: BTreeMap::new(),
+                    body: b"{}".to_vec(),
+                    secret_handle: Some(hdr_handle.clone()),
+                    credential_header: Some(hdr_name.to_owned()),
+                    credential_prefix: None,
+                    credential_scope: Some(handle.credential_scope()),
+                    redirect_policy: RedirectPolicy::DenyAll,
+                    timeout_ms: 5_000,
+                    lease_epoch: snapshot.lease_epoch,
+                    policy_epoch: snapshot.policy_epoch,
+                    capability_epoch: snapshot.capability_epoch,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+        }
+
+        let captured = server_task.await.unwrap();
+        let req_a = captured[0].to_ascii_lowercase();
+        let req_b = captured[1].to_ascii_lowercase();
+        assert!(req_a.contains(&format!("{header_a}: sec-a")));
+        assert!(!req_a.contains("sec-b"));
+        assert!(req_b.contains(&format!("{header_b}: sec-b")));
+        assert!(!req_b.contains("sec-a"));
+
+        assert_eq!(revoke_brokered_handle(&broker, &handle), 3);
     }
 
     #[test]

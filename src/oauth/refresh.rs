@@ -485,7 +485,9 @@ impl OAuthRefreshCoordinator {
 }
 
 /// Merge newly refreshed token material with preserved stored account/org identity and custom
-/// headers, retaining the existing refresh token when the server omits a rotated one (RFC 6749 §6).
+/// headers, retaining the existing refresh token when the server omits a rotated one (RFC 6749 §6)
+/// and clearing any stale expiry when the refresh response omits optional `expires_in`
+/// (RFC 6749 §5.1).
 fn merge_refreshed_oauth(
     existing: &OAuthTokenSecret,
     refreshed: &OAuthTokenSecret,
