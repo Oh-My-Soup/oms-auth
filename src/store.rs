@@ -289,9 +289,18 @@ impl CredentialStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let cipher = self.cipher.read().unwrap_or_else(PoisonError::into_inner);
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| db_error("begin refreshed token transaction", &error))?;
+        // A refresh is single-use. Retry only acquisition of the write transaction, never
+        // the HTTP request. Each attempt already has SQLite's five-second busy timeout.
+        let mut retried = false;
+        let transaction = loop {
+            match connection.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(transaction) => break transaction,
+                Err(error) if !retried && schema::is_sqlite_locked(&error) => {
+                    retried = true;
+                }
+                Err(error) => return Err(db_error("begin refreshed token transaction", &error)),
+            }
+        };
 
         let (meta, secret) = load_secret_locked(&transaction, &cipher, credential_id)?;
         if let Some(reason) = &meta.disabled_reason {
@@ -739,5 +748,64 @@ impl CredentialStore {
             .commit()
             .map_err(|error| db_error("commit SQLite transaction", &error))?;
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod refresh_write_tests {
+    use std::cell::Cell;
+
+    use rusqlite::Connection;
+
+    use super::CredentialStore;
+    use crate::{CredentialSecret, OAuthTokenSecret, ProviderId, SecretString};
+
+    // SQLite accepts a function pointer, not a closure. Only this test thread owns the blocker.
+    thread_local! {
+        static BLOCKER: Cell<Option<Connection>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn refresh_retries_a_busy_write_without_repeating_the_exchange() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("agent.db");
+        let store =
+            CredentialStore::open_with_private_file_vault(&db, dir.path().join("vault")).unwrap();
+        let old = OAuthTokenSecret::new(SecretString::new("test-access").unwrap())
+            .with_refresh_token(SecretString::new("test-refresh").unwrap())
+            .with_email("test@example.com");
+        let id = store
+            .upsert_credential(
+                &ProviderId::anthropic(),
+                &CredentialSecret::oauth(old.clone()),
+                true,
+            )
+            .unwrap()
+            .id;
+        let blocker = Connection::open(db).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        BLOCKER.set(Some(blocker));
+        store
+            .connection
+            .lock()
+            .unwrap()
+            .busy_handler(Some(|_| {
+                // End the competing transaction, but return BUSY for this attempt.
+                drop(BLOCKER.take());
+                false
+            }))
+            .unwrap();
+
+        let next = old
+            .clone()
+            .with_refresh_token(SecretString::new("test-rotated").unwrap());
+        store
+            .store_refreshed_oauth(id, &old, |_| next.clone())
+            .unwrap();
+        assert!(BLOCKER.take().is_none());
+        assert_eq!(
+            store.load_secret(id).unwrap().1,
+            CredentialSecret::oauth(next)
+        );
     }
 }
