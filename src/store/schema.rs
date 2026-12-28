@@ -299,7 +299,7 @@ fn enable_wal_with_retry(connection: &Connection) -> Result<(), AuthError> {
     }
 }
 
-fn is_sqlite_locked(error: &rusqlite::Error) -> bool {
+pub(super) fn is_sqlite_locked(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
         Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
